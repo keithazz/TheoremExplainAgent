@@ -28,11 +28,12 @@ from src.core.parse_video import (
 )
 from task_generator import get_banned_reasonings
 from task_generator.prompts_raw import (_code_font_size, _code_disable, _code_limit, _prompt_manim_cheatsheet)
+from src.utils.model_registry import validate_model_name, get_allowed_models
+from src.config.feature_flags import generation_temperature
 
-# Load allowed models list from JSON file
-allowed_models_path = os.path.join(os.path.dirname(__file__), 'src', 'utils', 'allowed_models.json')
-with open(allowed_models_path, 'r') as f:
-    allowed_models = json.load(f).get("allowed_models", [])
+# Exact allow-list (informational; validation also accepts lm_studio/ and
+# openrouter/ prefixed models — see src/utils/model_registry.py)
+allowed_models = get_allowed_models()
 
 load_dotenv(override=True)
 
@@ -666,12 +667,16 @@ class VideoGenerator:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description='Generate Manim videos using AI')
-    parser.add_argument('--model', type=str, choices=allowed_models,
-                      default='gemini/gemini-1.5-pro-002', help='Select the AI model to use')
+    parser.add_argument('--model', type=validate_model_name,
+                      default='gemini/gemini-1.5-pro-002',
+                      help='Select the AI model to use. Accepts exact names from '
+                           'src/utils/allowed_models.json plus any lm_studio/* or '
+                           'openrouter/* model (e.g. lm_studio/qwen2.5-coder-32b-instruct, '
+                           'openrouter/openai/o3-mini)')
     parser.add_argument('--topic', type=str, default=None, help='Topic to generate videos for')
     parser.add_argument('--context', type=str, default=None, help='Context of the topic')
-    parser.add_argument('--helper_model', type=str, choices=allowed_models,
-                      default=None, help='Select the helper model to use')
+    parser.add_argument('--helper_model', type=validate_model_name,
+                      default=None, help='Select the helper model to use (same naming rules as --model)')
     parser.add_argument('--only_gen_vid', action='store_true', help='Only generate videos to existing plans')
     parser.add_argument('--only_combine', action='store_true', help='Only combine videos')
     parser.add_argument('--peek_existing_videos', '--peek', action='store_true', help='Peek at existing videos')
@@ -686,8 +691,11 @@ if __name__ == "__main__":
     parser.add_argument('--manim_docs_path', type=str, default=Config.MANIM_DOCS_PATH, help="Path to manim docs") # Use Config
     parser.add_argument('--embedding_model', type=str,
                        default=Config.EMBEDDING_MODEL, # Use Config
-                       choices=["azure/text-embedding-3-large", "vertex_ai/text-embedding-005"],
-                       help='Select the embedding model to use')
+                       help='Select the embedding model to use for RAG. Known-good options: '
+                            '"azure/text-embedding-3-large" (repo default), '
+                            '"vertex_ai/text-embedding-005" (paper configuration), '
+                            'or a local server, e.g. "lm_studio/text-embedding-nomic-embed-text-v1.5". '
+                            'Note: OpenRouter does not provide an embeddings API.')
     parser.add_argument('--use_context_learning', action='store_true',
                        help='Use context learning with example Manim code')
     parser.add_argument('--context_learning_path', type=str,
@@ -711,23 +719,26 @@ if __name__ == "__main__":
         verbose = True
     else:
         verbose = False
+    # Generation temperature: repo default 0.7, overridable via
+    # TEA_GENERATION_TEMPERATURE (the paper does not specify this value).
+    gen_temperature = generation_temperature()
     planner_model = LiteLLMWrapper(
         model_name=args.model,
-        temperature=0.7,
+        temperature=gen_temperature,
         print_cost=True,
         verbose=verbose,
         use_langfuse=args.use_langfuse
     )
     helper_model = LiteLLMWrapper(
         model_name=args.helper_model if args.helper_model else args.model, # Use helper_model if provided, else planner_model
-        temperature=0.7,
+        temperature=gen_temperature,
         print_cost=True,
         verbose=verbose,
         use_langfuse=args.use_langfuse
     )
     scene_model = LiteLLMWrapper( # Initialize scene_model separately
         model_name=args.model,
-        temperature=0.7,
+        temperature=gen_temperature,
         print_cost=True,
         verbose=verbose,
         use_langfuse=args.use_langfuse

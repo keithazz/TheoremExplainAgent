@@ -14,11 +14,22 @@ from eval_suite.utils import calculate_geometric_mean
 from eval_suite.text_utils import parse_srt_to_text, fix_transcript, evaluate_text
 from eval_suite.video_utils import evaluate_video_chunk_new
 from eval_suite.image_utils import evaluate_sampled_images
+from src.utils.model_registry import (
+    validate_model_name,
+    validate_video_eval_model,
+    get_allowed_models,
+)
+from src.config.feature_flags import (
+    use_paper_eval_models,
+    eval_temperature,
+    PAPER_TEXT_EVAL_MODEL,
+    PAPER_IMAGE_EVAL_MODEL,
+    PAPER_VIDEO_EVAL_MODEL,
+)
 
 load_dotenv()
 
-with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "src", "utils", "allowed_models.json")) as f:
-    ALLOWED_MODELS = json.load(f)["allowed_models"]
+ALLOWED_MODELS = get_allowed_models()
 
 
 def combine_results(output_folder: str, combined_file: str, results: Dict[str, Dict]) -> None:
@@ -354,20 +365,30 @@ def main():
     for text, video, and image content using specified AI models.
     """
     parser = argparse.ArgumentParser(description='Automatic evaluation of theorem explanation videos with LLMs')
-    parser.add_argument('--model_text', type=str, 
-                       choices=ALLOWED_MODELS,
-                       default='azure/gpt-4o',
-                       help='Select the AI model to use for text evaluation')
-    parser.add_argument('--model_video', type=str,
-                       choices=['gemini/gemini-1.5-pro-002',
-                                'gemini/gemini-2.0-flash-exp',
-                                'gemini/gemini-2.0-pro-exp-02-05'],
-                       default='gemini/gemini-1.5-pro-002',
-                       help='Select the AI model to use for video evaluation')
-    parser.add_argument('--model_image', type=str,
-                       choices=ALLOWED_MODELS,
-                       default='azure/gpt-4o',
-                       help='Select the AI model to use for image evaluation')
+    # Repo defaults vs paper defaults (TEA_PAPER_EVAL_MODELS=1):
+    #   text/image: azure/gpt-4o  -> gpt-4o          (same model, direct OpenAI routing)
+    #   video:      gemini/gemini-1.5-pro-002 -> gemini/gemini-2.0-flash-001
+    # The paper evaluates Accuracy&Depth / Logical Flow / Visual Relevance /
+    # Element Layout with GPT-4o and Visual Consistency with Gemini 2.0 Flash.
+    default_text_model = PAPER_TEXT_EVAL_MODEL if use_paper_eval_models() else 'azure/gpt-4o'
+    default_image_model = PAPER_IMAGE_EVAL_MODEL if use_paper_eval_models() else 'azure/gpt-4o'
+    default_video_model = PAPER_VIDEO_EVAL_MODEL if use_paper_eval_models() else 'gemini/gemini-1.5-pro-002'
+
+    parser.add_argument('--model_text', type=validate_model_name,
+                       default=default_text_model,
+                       help='Select the AI model to use for text evaluation. Accepts exact '
+                            'names from src/utils/allowed_models.json plus lm_studio/* and '
+                            'openrouter/* models.')
+    parser.add_argument('--model_video', type=validate_video_eval_model,
+                       default=default_video_model,
+                       help='Select the AI model to use for video evaluation (must be a '
+                            'gemini/... model; video input is not supported by '
+                            'OpenAI-compatible providers)')
+    parser.add_argument('--model_image', type=validate_model_name,
+                       default=default_image_model,
+                       help='Select the AI model to use for image evaluation. Accepts exact '
+                            'names from src/utils/allowed_models.json plus lm_studio/* and '
+                            'openrouter/* models (vision-capable models only).')
     parser.add_argument('--eval_type', type=str, choices=['text', 'video', 'image', 'all'], default='all', help='Type of evaluation to perform')
     parser.add_argument('--file_path', type=str, help='Path to a file or a theorem folder', required=True)
     parser.add_argument('--output_folder', type=str, help='Directory to store the evaluation files', required=True)
@@ -380,18 +401,20 @@ def main():
 
     args = parser.parse_args()
 
-    # Initialize separate models
+    # Initialize separate models. Evaluation uses greedy decoding
+    # (temperature=0.0, matches the paper); override via TEA_EVAL_TEMPERATURE.
+    evaluation_temperature = eval_temperature()
     text_model = LiteLLMWrapper(
         model_name=args.model_text,
-        temperature=0.0,
+        temperature=evaluation_temperature,
     )
     video_model = GeminiWrapper(
         model_name=args.model_video,
-        temperature=0.0,
+        temperature=evaluation_temperature,
     )
     image_model = LiteLLMWrapper(
         model_name=args.model_image,
-        temperature=0.0,
+        temperature=evaluation_temperature,
     )
 
     models = {

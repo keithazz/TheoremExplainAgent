@@ -1,0 +1,1912 @@
+From 8271fe9c89fad31aa9a062f7d3fb21d5409dc88b Mon Sep 17 00:00:00 2001
+From: TEA Local Models <dev@example.com>
+Date: Wed, 15 Jul 2026 07:32:13 +0000
+Subject: [PATCH] Add LM Studio + OpenRouter support, replication feature
+ flags, tests, and docs
+
+- mllm_tools/litellm.py: OpenAI-compatible multimodal formatting for
+  lm_studio/ and openrouter/ models; extended o-series detection
+  (openrouter/openai/o*, azure/o*); tolerate completion_cost failures for
+  unpriced local models; configurable transport retries; api_base/api_key
+  passthrough; LM_STUDIO_API_KEY defaulting.
+- src/utils/model_registry.py (new): allow-list + prefix validation for
+  argparse; video-eval validator (Gemini-only).
+- src/utils/allowed_models.json: add allowed_model_prefixes.
+- src/config/feature_flags.py (new): TEA_* env flags incl. replication
+  flags TEA_PAPER_EMBEDDINGS / TEA_PAPER_EVAL_MODELS.
+- src/config/config.py: flag-aware embedding default.
+- generate_video.py / evaluate.py: registry-based validation, flag-aware
+  defaults and temperatures.
+- src/rag/vector_store.py: send Vertex-only task_type kwarg only to
+  vertex_ai/text-embedding-005; LM Studio embedding support.
+- tests/ (new): 98 hermetic unit tests covering new routing and existing
+  key functionality (extraction, scoring, prompts, input prep).
+- Docs: GETTING_STARTED.md, REPLICATION_NOTES.md, CLAUDE.md; .env.template
+  additions; requirements-dev.txt.
+---
+ .env.template                        |  20 +++
+ CLAUDE.md                            |  78 ++++++++++
+ GETTING_STARTED.md                   | 189 +++++++++++++++++++++++
+ REPLICATION_NOTES.md                 | 149 ++++++++++++++++++
+ evaluate.py                          |  63 +++++---
+ generate_video.py                    |  37 +++--
+ mllm_tools/litellm.py                | 176 ++++++++++++++++------
+ requirements-dev.txt                 |   2 +
+ src/config/config.py                 |  22 ++-
+ src/config/feature_flags.py          |  80 ++++++++++
+ src/rag/vector_store.py              |  16 +-
+ src/utils/allowed_models.json        |   6 +-
+ src/utils/model_registry.py          |  94 ++++++++++++
+ tests/conftest.py                    |  44 ++++++
+ tests/test_existing_functionality.py | 135 +++++++++++++++++
+ tests/test_feature_flags.py          |  98 ++++++++++++
+ tests/test_litellm_wrapper.py        | 217 +++++++++++++++++++++++++++
+ tests/test_model_registry.py         |  94 ++++++++++++
+ 18 files changed, 1436 insertions(+), 84 deletions(-)
+ create mode 100644 CLAUDE.md
+ create mode 100644 GETTING_STARTED.md
+ create mode 100644 REPLICATION_NOTES.md
+ create mode 100644 requirements-dev.txt
+ create mode 100644 src/config/feature_flags.py
+ create mode 100644 src/utils/model_registry.py
+ create mode 100644 tests/conftest.py
+ create mode 100644 tests/test_existing_functionality.py
+ create mode 100644 tests/test_feature_flags.py
+ create mode 100644 tests/test_litellm_wrapper.py
+ create mode 100644 tests/test_model_registry.py
+
+diff --git a/.env.template b/.env.template
+index 8053266..5dba0b5 100644
+--- a/.env.template
++++ b/.env.template
+@@ -1,6 +1,26 @@
+ # OpenAI
+ OPENAI_API_KEY=""
+ 
++# LM Studio (local OpenAI-compatible server)
++# Start the server in LM Studio (default port 1234) and point to /v1.
++# Use models as: --model lm_studio/<model-id-as-shown-in-lmstudio>
++LM_STUDIO_API_BASE="http://localhost:1234/v1"
++LM_STUDIO_API_KEY="lm-studio"
++
++# OpenRouter (single API key for many frontier + open models)
++# Use models as: --model openrouter/<vendor>/<model-id>, e.g. openrouter/openai/o3-mini
++OPENROUTER_API_KEY=""
++# Optional override; defaults to https://openrouter.ai/api/v1
++# OPENROUTER_API_BASE=""
++
++# --- TheoremExplainAgent feature flags (see REPLICATION_NOTES.md) ---
++# TEA_PAPER_EMBEDDINGS=1        # default embedding model -> vertex_ai/text-embedding-005 (paper)
++# TEA_PAPER_EVAL_MODELS=1       # eval defaults -> gpt-4o (text/image), gemini-2.0-flash-001 (video) (paper)
++# TEA_EMBEDDING_MODEL=""        # explicit embedding model override (e.g. lm_studio/text-embedding-nomic-embed-text-v1.5)
++# TEA_GENERATION_TEMPERATURE=0.7  # planner/coder temperature (repo default 0.7; paper unspecified)
++# TEA_EVAL_TEMPERATURE=0.0        # evaluation temperature (repo + paper: greedy)
++# TEA_LLM_MAX_RETRIES=99          # transport retries per LLM call (lower for local servers, e.g. 2)
++
+ # Azure OpenAI
+ AZURE_API_KEY=""
+ AZURE_API_BASE=""
+diff --git a/CLAUDE.md b/CLAUDE.md
+new file mode 100644
+index 0000000..7df77a8
+--- /dev/null
++++ b/CLAUDE.md
+@@ -0,0 +1,78 @@
++# CLAUDE.md — TheoremExplainAgent (local-models fork)
++
++Guidance for Claude Code working in this repository.
++
++## What this repo is
++
++TheoremExplainAgent (TEA) generates long-form theorem-explanation videos: a **planner agent** produces scene outlines → storyboards → technical implementation → animation/narration plans; a **coding agent** turns each scene plan into a Manim Community Edition (0.18.1) Python script with Kokoro TTS voiceover; scripts are rendered and concatenated into one video. A separate **evaluation suite** scores videos on 5 dimensions (Accuracy & Depth, Visual Relevance, Logical Flow, Element Layout, Visual Consistency; overall = geometric mean).
++
++This fork adds **LM Studio** (local, `lm_studio/<model-id>`) and **OpenRouter** (`openrouter/<vendor>/<model>`) support on top of the upstream providers, plus replication feature flags. See `REPLICATION_NOTES.md` and `GETTING_STARTED.md`.
++
++## Commands
++
++```bash
++# Unit tests (hermetic — no network, no API keys, LLMs mocked)
++python -m pytest tests/ -q
++
++# Generate one topic
++python generate_video.py --model "lm_studio/<id>" --topic "Bubble Sort" --context "..."
++
++# Generate a benchmark file (20 theorems)
++python generate_video.py --model "openrouter/openai/o3-mini" --theorems_path data/thb_easy/math.json --output_dir output/run1
++
++# Stage control: --only_plan | --only_render | --only_combine | --check_status | --peek
++
++# Evaluate
++python evaluate.py --eval_type all --file_path output/run1/<topic> --output_folder eval_out
++```
++
++There is no linter/formatter configured upstream; match surrounding style. Python 3.12, conda env `tea`.
++
++## Architecture map
++
++| Path | Role |
++|---|---|
++| `generate_video.py` | Entry point + `VideoGenerator` orchestrator (async; scene/topic concurrency semaphores; N-retry code-fix loop; success marker = `succ_rendered.txt` per scene) |
++| `evaluate.py` | Entry point for the 5-metric evaluation (text via SRT transcript, image via sampled key frames, video via chunked Gemini calls) |
++| `src/core/video_planner.py` | Planner agent: outline → per-scene plans |
++| `src/core/code_generator.py` | Coding agent: Manim code gen, error-fix loop, banned-reasoning filter, optional visual-fix (VLM) path |
++| `src/core/video_renderer.py` | Runs Manim, combines scenes |
++| `src/rag/vector_store.py`, `src/rag/rag_integration.py` | ChromaDB RAG over Manim docs (k=2, threshold 0.5); embedding fn via LiteLLM |
++| `mllm_tools/litellm.py` | **The** LLM gateway (`LiteLLMWrapper`). All provider routing, o-series handling, message formatting lives here |
++| `mllm_tools/gemini.py` | Native Gemini wrapper — required for video-file input (evaluation only) |
++| `task_generator/` | Prompt templates. `prompts_raw/*.txt` are the source of truth; `prompts_raw/__init__.py` embeds them as `_prompt_*` strings (keep both in sync if editing) |
++| `eval_suite/` | Metric implementations + JSON/score parsing utilities |
++| `src/utils/model_registry.py` | Model-name validation: exact allow-list (`allowed_models.json`) + `allowed_model_prefixes` (`lm_studio/`, `openrouter/`) |
++| `src/config/feature_flags.py` | All env-var flags (`TEA_*`). Read at call time, never cached at import |
++| `src/config/config.py` | Paths + embedding default (flag-aware) |
++| `data/thb_{easy,medium,hard}/*.json` | TheoremExplainBench: 12 files × 20 theorems |
++| `output/<topic>/scene<i>/` | Per-scene artifacts: plans, `code/` versions, logs, `succ_rendered.txt` |
++
++## Model plumbing — read before touching
++
++- **Model names are LiteLLM route strings.** Provider prefix decides credentials and multimodal formatting: `gemini/*` uses bare data-URL image blocks; `gpt*`, `openai/`, `azure/`, `lm_studio/`, `openrouter/` use OpenAI `image_url: {url, detail}` blocks (`_is_openai_compatible` in `mllm_tools/litellm.py`).
++- **o-series models** (`o1`, `o3-mini`, incl. `openai/`, `azure/`, `openrouter/openai/` routings) must not receive `temperature`; the wrapper sends `reasoning_effort="medium"` instead (`_is_o_series_model`). Preserve this — it matches the paper's "o3-mini (medium)".
++- **Adding a hosted model**: append to `allowed_models` in `src/utils/allowed_models.json`. Adding a provider prefix: append to `allowed_model_prefixes` *and* make sure `_is_openai_compatible` / message formatting handles it.
++- **Video evaluation is Gemini-only** (`validate_video_eval_model`): OpenAI-compatible APIs can't take raw video. Don't "fix" this by routing video eval through LiteLLM.
++- **Wrapper error contract**: `LiteLLMWrapper.__call__` returns the *stringified exception* on failure rather than raising (upstream behavior; the retry loop pattern-matches on responses). Don't change to raise without reworking callers.
++- Credentials via `.env` (LiteLLM conventions): `LM_STUDIO_API_BASE`/`LM_STUDIO_API_KEY`, `OPENROUTER_API_KEY`, `GEMINI_API_KEY`, etc.
++
++## Feature flags (env vars, see `src/config/feature_flags.py`)
++
++`TEA_PAPER_EMBEDDINGS`, `TEA_PAPER_EVAL_MODELS` (paper-replication defaults), `TEA_EMBEDDING_MODEL` (explicit override), `TEA_GENERATION_TEMPERATURE` (default 0.7), `TEA_EVAL_TEMPERATURE` (default 0.0), `TEA_LLM_MAX_RETRIES` (default 99). When adding behavior toggles, put them here as call-time functions — the tests rely on `monkeypatch.setenv` taking effect without reimport.
++
++## Conventions & gotchas
++
++- Generated Manim code must import `from src.utils.kokoro_voiceover import KokoroService` — this import path is dictated by the prompt templates; renaming that module breaks every generated script.
++- `output/` scene folders are the checkpointing mechanism; stage flags (`--only_*`) resume from what exists on disk. Don't delete markers casually.
++- The Chroma DB under `data/rag/chroma_db` is tied to the embedding model that built it; switching embedding models requires deleting it.
++- `requirements.txt` pins matter for replication (Manim 0.18.1 + plugin versions from the paper's Appendix D.2). Don't bump them in replication-facing changes.
++- Keep tests hermetic: mock `litellm.completion` (see `tests/test_litellm_wrapper.py`), never call real endpoints. Heavy Google SDKs are stubbed in `tests/conftest.py` when absent.
++- Windows/WSL context: the maintainer runs Manim in WSL2 with LM Studio on the Windows host — `localhost` may need to be the Windows host IP in `LM_STUDIO_API_BASE` (see GETTING_STARTED.md §3).
++
++## When asked to run experiments
++
++1. Confirm which roles go local vs hosted (planner/coder via `--model`, optional `--helper_model`; eval via `evaluate.py` flags).
++2. For paper-comparable runs: set `TEA_PAPER_*` flags, keep `--use_visual_fix_code` and `--use_context_learning` OFF, `--max_retries 5`, no `--helper_model`. Full recipe in `REPLICATION_NOTES.md` §4.
++3. Success-rate accounting = all scenes of a theorem have `succ_rendered.txt` (`--check_status`).
++4. Long benchmark runs: one theorem ≈ many LLM calls + rendering; prefer `--sample_size` smoke runs before full sweeps.
+diff --git a/GETTING_STARTED.md b/GETTING_STARTED.md
+new file mode 100644
+index 0000000..d6efecf
+--- /dev/null
++++ b/GETTING_STARTED.md
+@@ -0,0 +1,189 @@
++# Getting Started — TheoremExplainAgent with Local (LM Studio) and OpenRouter Models
++
++This guide sets up the forked TheoremExplainAgent (TEA) pipeline on a Windows machine using WSL2 for the Python/Manim toolchain, LM Studio (running on Windows, using the GPU) for local models, and OpenRouter as a single-key gateway to frontier models.
++
++## 0. Architecture at a glance
++
++```
++┌─ Windows ────────────────────────────┐   ┌─ WSL2 (Ubuntu) ─────────────────────┐
++│  LM Studio                           │   │  TEA repo (python 3.12)             │
++│  - serves OpenAI-compatible API      │◄──┤  generate_video.py / evaluate.py    │
++│    on http://<host>:1234/v1          │   │  Manim + LaTeX + ffmpeg + Kokoro    │
++│  - GPU inference (RTX 5090)          │   │  RAG: ChromaDB (optional)           │
++└──────────────────────────────────────┘   └──────────────┬──────────────────────┘
++                                                          │ HTTPS
++                                            OpenRouter / OpenAI / Gemini APIs
++```
++
++Model routing is handled by LiteLLM. Model names carry a provider prefix:
++
++| Prefix | Example | Credentials |
++|---|---|---|
++| `lm_studio/` | `lm_studio/qwen2.5-coder-32b-instruct` | `LM_STUDIO_API_BASE`, `LM_STUDIO_API_KEY` |
++| `openrouter/` | `openrouter/openai/o3-mini` | `OPENROUTER_API_KEY` |
++| (upstream) | `gpt-4o`, `gemini/gemini-2.0-flash-001`, ... | as per the original repo |
++
++## 1. WSL2 environment
++
++Run everything below inside your WSL2 Ubuntu distro. **Clone into the native Linux filesystem** (e.g. `~/repos/`), not `/mnt/c/...` — NTFS breaks `chmod` semantics and slows Manim renders dramatically.
++
++```bash
++sudo apt update
++sudo apt install -y build-essential pkg-config python3-dev \
++    libcairo2-dev libpango1.0-dev libsdl-pango-dev \
++    ffmpeg portaudio19-dev \
++    texlive texlive-latex-extra texlive-fonts-extra texlive-science \
++    sox git wget unzip
++```
++
++LaTeX is required by Manim for `MathTex`/`Tex` rendering; missing packages are the most common cause of "LaTeX rendering errors" in the pipeline.
++
++## 2. Repo + Python environment
++
++```bash
++cd ~/repos
++git clone https://github.com/<your-org>/TheoremExplainAgent.git   # your fork
++cd TheoremExplainAgent
++git apply local-model-support.patch    # if applying the patch to a fresh upstream clone
++
++# Conda (matches upstream) or venv — python 3.12
++conda create --name tea python=3.12.8 -y
++conda activate tea
++pip install -r requirements.txt
++pip install -r requirements-dev.txt    # pytest, for the unit tests
++```
++
++Note: `requirements.txt` pins `kokoro-onnx[gpu]`. Inside WSL this pulls `onnxruntime-gpu`; if you don't have CUDA set up inside WSL, install the CPU variant instead (`pip install kokoro-onnx`) — TTS is cheap on CPU.
++
++### Kokoro TTS model files
++
++```bash
++mkdir -p models
++wget -P models https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files/kokoro-v0_19.onnx
++wget -P models https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files/voices.bin
++```
++
++### Verify the install
++
++```bash
++python -m pytest tests/ -q        # should be all green, no network needed
++python -c "import manim; print(manim.__version__)"   # expect 0.18.x
++```
++
++## 3. LM Studio (Windows side)
++
++1. In LM Studio, load your model (e.g. a Qwen coder variant). For **planner/coder** roles pick a strong instruction-following coder model; for **image evaluation** you need a vision model with its mmproj loaded.
++2. Start the server: Developer tab → Start Server (default port `1234`). Enable "Serve on Local Network" so WSL can reach it.
++3. Note the **model identifier** exactly as LM Studio shows it (e.g. `qwen2.5-coder-32b-instruct`). That string goes after the `lm_studio/` prefix.
++
++### Reaching LM Studio from WSL2
++
++- **Windows 11 with mirrored networking** (`networkingMode=mirrored` in `.wslconfig`): `http://localhost:1234/v1` works directly.
++- **Default NAT networking**: `localhost` inside WSL is *not* Windows. Use the Windows host address:
++  ```bash
++  # Usually works:
++  export WIN_HOST=$(ip route show default | awk '{print $3}')
++  curl http://$WIN_HOST:1234/v1/models
++  ```
++  Put that IP in `LM_STUDIO_API_BASE`. If Windows Firewall blocks it, allow inbound TCP 1234 for LM Studio.
++
++## 4. Configure `.env`
++
++```bash
++cp .env.template .env
++```
++
++Minimal local + OpenRouter setup:
++
++```dotenv
++# LM Studio (adjust host per section 3)
++LM_STUDIO_API_BASE="http://localhost:1234/v1"
++LM_STUDIO_API_KEY="lm-studio"
++
++# OpenRouter
++OPENROUTER_API_KEY="sk-or-..."
++
++# Gemini — still required if you run video evaluation (Visual Consistency metric)
++GEMINI_API_KEY="..."
++
++# TTS
++KOKORO_MODEL_PATH="models/kokoro-v0_19.onnx"
++KOKORO_VOICES_PATH="models/voices.bin"
++KOKORO_DEFAULT_VOICE="af"
++KOKORO_DEFAULT_SPEED="1.0"
++KOKORO_DEFAULT_LANG="en-us"
++
++# Recommended for local servers: fail fast instead of retrying 99 times
++TEA_LLM_MAX_RETRIES=2
++```
++
++## 5. Smoke tests
++
++**Fully local generation** (planner + coder on LM Studio):
++
++```bash
++python generate_video.py \
++    --model "lm_studio/qwen2.5-coder-32b-instruct" \
++    --helper_model "lm_studio/qwen2.5-coder-32b-instruct" \
++    --topic "Bubble Sort" \
++    --context "a simple sorting algorithm that repeatedly swaps adjacent elements"
++```
++
++**Mixed via OpenRouter** (paper-strength planner, local coder):
++
++```bash
++python generate_video.py \
++    --model "openrouter/openai/o3-mini" \
++    --helper_model "lm_studio/qwen2.5-coder-32b-instruct" \
++    --topic "Hamming Distance" \
++    --context "number of positions at which two strings differ"
++```
++
++Output lands in `output/<topic_slug>/`; the combined video is `<topic_slug>_combined.mp4`. Use `--only_plan`, `--only_render`, `--only_combine`, and `--check_status` to run stages independently.
++
++## 6. RAG (optional)
++
++Download the Manim docs bundle linked in the upstream README (Google Drive), unzip to `data/rag/manim_docs`, then add `--use_rag --chroma_db_path data/rag/chroma_db --manim_docs_path data/rag/manim_docs --embedding_model <model>`.
++
++Embedding options:
++- `azure/text-embedding-3-large` — repo default (needs Azure creds)
++- `vertex_ai/text-embedding-005` — paper configuration (needs GCP creds; or set `TEA_PAPER_EMBEDDINGS=1`)
++- `lm_studio/<embedding-model-id>` — fully local, e.g. `lm_studio/text-embedding-nomic-embed-text-v1.5` (load the embedding model in LM Studio first)
++
++The vector DB is built on first RAG run. **It is tied to the embedding model** — if you switch embedding models, delete `data/rag/chroma_db` and rebuild, and don't compare RAG results across different embedding models.
++
++## 7. Evaluation
++
++```bash
++python evaluate.py \
++    --model_text "lm_studio/qwen2.5-vl-7b" \
++    --model_image "lm_studio/qwen2.5-vl-7b" \
++    --model_video "gemini/gemini-2.0-flash-001" \
++    --eval_type all \
++    --file_path output/bubble_sort \
++    --output_folder eval_out
++```
++
++Constraints to know:
++- `--model_video` **must** be a `gemini/...` model: the Visual Consistency metric sends raw video files, which OpenAI-compatible APIs (LM Studio, OpenRouter) can't ingest.
++- `--model_image` needs a vision-capable model (in LM Studio: a VLM with mmproj).
++- For **scoring runs you intend to compare against the paper**, do not use local eval models — see `REPLICATION_NOTES.md`.
++
++## 8. Running the unit tests
++
++```bash
++python -m pytest tests/ -q
++```
++
++The tests are hermetic (LLM calls are mocked; no API keys, no network, no GPU needed). They cover the new provider routing plus the pre-existing plumbing (code/JSON extraction, score conversion, geometric-mean scoring, prompt assembly).
++
++## 9. Common failure modes
++
++| Symptom | Cause / fix |
++|---|---|
++| `Connection refused` on lm_studio/ model | Wrong host from WSL (see §3), server not started, or firewall. `curl $LM_STUDIO_API_BASE/models` to confirm. |
++| Model replies but pipeline loops on "fix code" | Local model too weak for the code-gen prompt format; try a larger coder model or route the coder role via OpenRouter. |
++| LaTeX errors during render | Missing texlive packages (see §1). |
++| Video evaluation errors with lm_studio/openrouter model | Expected — video eval is Gemini-only; the CLI validator now rejects these up front. |
++| RAG retrieval returns nothing after switching embedding models | Stale Chroma DB built with a different embedding model; delete `data/rag/chroma_db`. |
++| Requests hang for a long time on transient errors | `TEA_LLM_MAX_RETRIES` defaults to 99 (upstream behavior); set it to 2–3 for local servers. |
+diff --git a/REPLICATION_NOTES.md b/REPLICATION_NOTES.md
+new file mode 100644
+index 0000000..abeb6cd
+--- /dev/null
++++ b/REPLICATION_NOTES.md
+@@ -0,0 +1,149 @@
++# Replication Notes — TheoremExplainAgent (ACL 2025)
++
++Audit of the released codebase (upstream `TIGER-AI-Lab/TheoremExplainAgent`, commit `7d4db27` "code release" + README-only follow-ups) against the paper *"TheoremExplainAgent: Towards Video-based Multimodal Explanations for LLM Theorem Understanding"* (ACL 2025, pp. 6663–6684). Two goals:
++
++1. Identify where the released code deviates from the setup described in the paper (likely due to post-publication edits or provider changes).
++2. Pin down the exact configuration values needed to attempt a replication.
++
++A note on provenance: the repo's history contains a single squashed "code release" commit followed only by README edits, so the code here *is* the public release — but a squashed release can already differ from the internal experiment code. Deviations below are therefore "released code vs. paper text", the best observable proxy.
++
++---
++
++## 1. Deviations behind feature flags (env-toggleable)
++
++These are controlled via environment variables (see `src/config/feature_flags.py`). **Unset = upstream repo behavior. Set = paper behavior** (except where noted).
++
++### D1. Default RAG embedding model — `TEA_PAPER_EMBEDDINGS`
++
++| | Value |
++|---|---|
++| Repo default | `azure/text-embedding-3-large` (`src/config/config.py`, `--embedding_model` default) |
++| Paper (Appendix D.2) | `text-embedding-005` from Google Vertex AI → `vertex_ai/text-embedding-005` |
++| Replication | `TEA_PAPER_EMBEDDINGS=1` (or pass `--embedding_model vertex_ai/text-embedding-005`) |
++
++The upstream CLI even *restricted* choices to these two models, with the non-paper one as default — a strong sign the Azure default is a post-hoc convenience change. Note the Chroma DB is embedding-model-specific: rebuild `data/rag/chroma_db` after switching.
++
++`TEA_EMBEDDING_MODEL=<model>` is a general override (e.g. for a local LM Studio embedding model) and takes precedence over the flag. Using a local embedding model is a further deviation from the paper — fine for experimentation, not for replication.
++
++### D2. Evaluation model defaults — `TEA_PAPER_EVAL_MODELS`
++
++| Metric | Repo default | Paper (§3.3) |
++|---|---|---|
++| Accuracy & Depth, Logical Flow (text) | `azure/gpt-4o` | GPT-4o |
++| Visual Relevance, Element Layout (image) | `azure/gpt-4o` | GPT-4o |
++| Visual Consistency (video) | `gemini/gemini-1.5-pro-002` | **Gemini 2.0 Flash** |
++
++The video-eval default is a real deviation: the paper explicitly says Visual Consistency is evaluated with Gemini 2.0-Flash, but `evaluate.py` defaults to Gemini 1.5 Pro. `TEA_PAPER_EVAL_MODELS=1` switches defaults to `gpt-4o` (direct OpenAI routing) and `gemini/gemini-2.0-flash-001`.
++
++Caveats that cannot be fully resolved:
++- `azure/gpt-4o` vs `gpt-4o` is the same model family but Azure snapshots/versions can differ from openai.com's current `gpt-4o` alias; the paper does not name a snapshot.
++- The paper cites "Gemini 2.0 Flash (DeepMind, 2025)"; the upstream choices list also offered `gemini-2.0-flash-exp`. The flag uses the GA checkpoint `gemini-2.0-flash-001`. If you want the experimental checkpoint, pass `--model_video gemini/gemini-2.0-flash-exp` explicitly.
++
++### D3. Generation temperature — `TEA_GENERATION_TEMPERATURE`
++
++The repo hardcodes `temperature=0.7` for planner/coder/helper models. **The paper does not state a generation temperature** (only that *evaluation* uses greedy decoding). Default remains `0.7` (repo behavior); the env var exists for sensitivity analysis. For replication, leave unset.
++
++### D4. Evaluation temperature — `TEA_EVAL_TEMPERATURE`
++
++Repo and paper agree: `0.0` (greedy). Exposed as a knob; **leave unset for replication.**
++
++### D5. Transport-level LLM retries — `TEA_LLM_MAX_RETRIES`
++
++The repo passes `max_retries=99` to every `litellm.completion` call (transport retries, distinct from the paper's N=5 *code-fix* retries). Not mentioned in the paper; it mostly affects wall-clock robustness, not results. Default preserved at 99; set 2–3 for local servers where you want fast failure. **Leave unset for replication.**
++
++---
++
++## 2. Deviations documented but not flaggable
++
++### D6. TTS engine (Kokoro) is baked into the prompts
++The paper only says narration comes from "a text-to-speech service". The released prompts hardcode `KokoroService` (`task_generator/prompts_raw/prompt_code_generation.txt` instructs the model to `from src.utils.kokoro_voiceover import KokoroService`), while `requirements.txt` still carries `azure-cognitiveservices-speech` and `gTTS` — residue suggesting a different engine may have been used during the paper's experiments. Swapping TTS would require editing prompt templates (which changes the code-gen prompt itself), so this is not behind a flag. Impact: narration voice and phoneme timing (and hence SRT timing) may differ from the paper's artifacts; the five metrics score transcript text and frames, so the expected impact on scores is small but nonzero (Logical Flow/Accuracy read the transcript, which is model-authored regardless of TTS).
++
++### D7. `banned_reasonings` post-hoc filter
++`CodeGenerator` and `generate_video.py` load a list of banned response patterns (`task_generator/prompts_raw/banned_reasonings.txt`) used to reject degenerate model outputs. This mechanism is not described in the paper but is present in the release commit, so it was most plausibly active during the experiments. Kept as-is (treated as paper behavior).
++
++### D8. Optional features that must stay OFF for replication
++Two capabilities exist in the release but are absent from the paper's method section; both default to off — **do not enable them for replication runs**:
++- `--use_visual_fix_code` (VLM-in-the-loop visual self-correction from rendered frames)
++- `--use_context_learning` (few-shot Manim example injection)
++
++### D9. Post-publication model allow-list entries
++`allowed_models.json` includes models that postdate the experiments (Claude 3.5 Sonnet v2, Claude 3.5 Haiku, Claude 3.7 Sonnet). Cosmetic. This fork additionally allows `lm_studio/` and `openrouter/` prefixes — using those is by definition not a replication of the paper's four agents.
++
++### D10. Default theorems path points to a non-existent file
++`Config.THEOREMS_PATH = data/easy_20.json` does not exist in the repo. The benchmark ships as `data/thb_{easy,medium,hard}/{math,physics,chemistry,comp_sci}.json` (12 files × 20 theorems = 240). Always pass `--theorems_path` explicitly (see §4).
++
++### D11. Fork-local hardening (this patch, behavior-preserving intent)
++- `completion_cost` failures are now swallowed (cost printed as $0) — upstream crashed the cost printout for models unknown to LiteLLM's price map. No effect on generation.
++- The Vertex-only `task_type` embedding kwarg is now only sent to `vertex_ai/text-embedding-005` (upstream sent `task_type=None` to all other providers). For Azure this is a no-op normalization; it unblocks OpenAI-compatible embedding servers.
++- The o-series detection regex was extended to catch `openrouter/openai/o3-mini` and `azure/o3-mini`. For the paper's model strings (`openai/o3-mini`, bare `o3-mini`) behavior is unchanged: temperature dropped, `reasoning_effort="medium"` — matching the paper's "o3-mini (medium)".
++
++---
++
++## 3. Settings verified as MATCHING the paper (no action needed)
++
++| Paper claim | Repo evidence |
++|---|---|
++| N = 5 code-fix retries (Table 3) | `--max_retries` default 5 |
++| o3-mini at medium reasoning effort | `reasoning_effort="medium"` for o-series in `mllm_tools/litellm.py` |
++| Greedy decoding for evaluation | `temperature=0.0` in `evaluate.py` |
++| RAG: k=2 documents per query | `k=2` in `src/rag/rag_integration.py` |
++| RAG: relevance threshold 0.5 | `score_threshold=0.5` in `src/rag/vector_store.py` |
++| ChromaDB + Langchain `RecursiveCharacterTextSplitter` | `src/rag/vector_store.py` |
++| Manim CE 0.18.1; ManimPango 0.6.0; manim-physics 0.4.0; manim-ml 0.0.24; manim-chemistry 0.4.4; manim-dsa 0.2.0; manim-circuit 0.0.3 | pinned in `requirements.txt` |
++| Overall score = geometric mean of dimensions | `calculate_geometric_mean` in `eval_suite/utils.py` |
++| Same model for planner and coder | run without `--helper_model` (defaults to `--model`) |
++
++---
++
++## 4. Replication recipe
++
++Environment:
++```dotenv
++TEA_PAPER_EMBEDDINGS=1        # only matters for +RAG runs
++TEA_PAPER_EVAL_MODELS=1       # for evaluate.py runs
++# leave TEA_GENERATION_TEMPERATURE, TEA_EVAL_TEMPERATURE, TEA_LLM_MAX_RETRIES unset
++```
++
++Paper agent → model string:
++
++| Paper agent | `--model` |
++|---|---|
++| GPT-4o | `gpt-4o` (or `azure/gpt-4o` if that's your access path — see D2 caveat) |
++| Gemini 2.0 Flash | `gemini/gemini-2.0-flash-001` |
++| Claude 3.5 Sonnet **v1** | `bedrock/anthropic.claude-3-5-sonnet-20240620-v1:0` (v1 = the 20240620 snapshot; do *not* use v2/20241022) |
++| o3-mini (medium) | `openai/o3-mini` |
++
++Generation, per benchmark file (repeat for all 12 files under `data/thb_*/`):
++```bash
++python generate_video.py \
++    --model "openai/o3-mini" \
++    --theorems_path data/thb_easy/math.json \
++    --output_dir output/o3-mini/thb_easy_math \
++    --max_retries 5 \
++    --max_scene_concurrency 1
++# +RAG variant: add
++#   --use_rag --embedding_model vertex_ai/text-embedding-005 \
++#   --chroma_db_path data/rag/chroma_db --manim_docs_path data/rag/manim_docs
++```
++Do **not** pass `--helper_model`, `--use_visual_fix_code`, or `--use_context_learning`.
++
++Success rate (Table 1) = fraction of theorems whose scenes all rendered (`--check_status` / `--peek` report this; a scene is successful when `succ_rendered.txt` exists).
++
++Evaluation (Table 2):
++```bash
++TEA_PAPER_EVAL_MODELS=1 python evaluate.py \
++    --eval_type all --bulk_evaluate \
++    --file_path output/o3-mini \
++    --output_folder eval/o3-mini \
++    --retry_limit 3 --combine
++```
++
++## 5. Known irreducible sources of drift
++
++Even with every flag set, exact numbers will not reproduce:
++- Closed-source model checkpoints have moved since the experiments (`gpt-4o` and `o3-mini` aliases float; Gemini experimental checkpoints get retired).
++- Generation at temperature 0.7 is stochastic; the paper reports single runs, not seeds.
++- LLM-as-judge scores drift with judge checkpoint versions (and the paper itself reports weak human correlation for 3 of 5 metrics — Spearman 0.14–0.17).
++- TTS engine ambiguity (D6).
++
++Treat "replication" as *methodological* replication: same pipeline, same hyperparameters, same metric definitions — expect scores within a few points of Tables 1–2, not identical values.
+diff --git a/evaluate.py b/evaluate.py
+index e6da363..ed210a0 100644
+--- a/evaluate.py
++++ b/evaluate.py
+@@ -14,11 +14,22 @@ from eval_suite.utils import calculate_geometric_mean
+ from eval_suite.text_utils import parse_srt_to_text, fix_transcript, evaluate_text
+ from eval_suite.video_utils import evaluate_video_chunk_new
+ from eval_suite.image_utils import evaluate_sampled_images
++from src.utils.model_registry import (
++    validate_model_name,
++    validate_video_eval_model,
++    get_allowed_models,
++)
++from src.config.feature_flags import (
++    use_paper_eval_models,
++    eval_temperature,
++    PAPER_TEXT_EVAL_MODEL,
++    PAPER_IMAGE_EVAL_MODEL,
++    PAPER_VIDEO_EVAL_MODEL,
++)
+ 
+ load_dotenv()
+ 
+-with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "src", "utils", "allowed_models.json")) as f:
+-    ALLOWED_MODELS = json.load(f)["allowed_models"]
++ALLOWED_MODELS = get_allowed_models()
+ 
+ 
+ def combine_results(output_folder: str, combined_file: str, results: Dict[str, Dict]) -> None:
+@@ -354,20 +365,30 @@ def main():
+     for text, video, and image content using specified AI models.
+     """
+     parser = argparse.ArgumentParser(description='Automatic evaluation of theorem explanation videos with LLMs')
+-    parser.add_argument('--model_text', type=str, 
+-                       choices=ALLOWED_MODELS,
+-                       default='azure/gpt-4o',
+-                       help='Select the AI model to use for text evaluation')
+-    parser.add_argument('--model_video', type=str,
+-                       choices=['gemini/gemini-1.5-pro-002',
+-                                'gemini/gemini-2.0-flash-exp',
+-                                'gemini/gemini-2.0-pro-exp-02-05'],
+-                       default='gemini/gemini-1.5-pro-002',
+-                       help='Select the AI model to use for video evaluation')
+-    parser.add_argument('--model_image', type=str,
+-                       choices=ALLOWED_MODELS,
+-                       default='azure/gpt-4o',
+-                       help='Select the AI model to use for image evaluation')
++    # Repo defaults vs paper defaults (TEA_PAPER_EVAL_MODELS=1):
++    #   text/image: azure/gpt-4o  -> gpt-4o          (same model, direct OpenAI routing)
++    #   video:      gemini/gemini-1.5-pro-002 -> gemini/gemini-2.0-flash-001
++    # The paper evaluates Accuracy&Depth / Logical Flow / Visual Relevance /
++    # Element Layout with GPT-4o and Visual Consistency with Gemini 2.0 Flash.
++    default_text_model = PAPER_TEXT_EVAL_MODEL if use_paper_eval_models() else 'azure/gpt-4o'
++    default_image_model = PAPER_IMAGE_EVAL_MODEL if use_paper_eval_models() else 'azure/gpt-4o'
++    default_video_model = PAPER_VIDEO_EVAL_MODEL if use_paper_eval_models() else 'gemini/gemini-1.5-pro-002'
++
++    parser.add_argument('--model_text', type=validate_model_name,
++                       default=default_text_model,
++                       help='Select the AI model to use for text evaluation. Accepts exact '
++                            'names from src/utils/allowed_models.json plus lm_studio/* and '
++                            'openrouter/* models.')
++    parser.add_argument('--model_video', type=validate_video_eval_model,
++                       default=default_video_model,
++                       help='Select the AI model to use for video evaluation (must be a '
++                            'gemini/... model; video input is not supported by '
++                            'OpenAI-compatible providers)')
++    parser.add_argument('--model_image', type=validate_model_name,
++                       default=default_image_model,
++                       help='Select the AI model to use for image evaluation. Accepts exact '
++                            'names from src/utils/allowed_models.json plus lm_studio/* and '
++                            'openrouter/* models (vision-capable models only).')
+     parser.add_argument('--eval_type', type=str, choices=['text', 'video', 'image', 'all'], default='all', help='Type of evaluation to perform')
+     parser.add_argument('--file_path', type=str, help='Path to a file or a theorem folder', required=True)
+     parser.add_argument('--output_folder', type=str, help='Directory to store the evaluation files', required=True)
+@@ -380,18 +401,20 @@ def main():
+ 
+     args = parser.parse_args()
+ 
+-    # Initialize separate models
++    # Initialize separate models. Evaluation uses greedy decoding
++    # (temperature=0.0, matches the paper); override via TEA_EVAL_TEMPERATURE.
++    evaluation_temperature = eval_temperature()
+     text_model = LiteLLMWrapper(
+         model_name=args.model_text,
+-        temperature=0.0,
++        temperature=evaluation_temperature,
+     )
+     video_model = GeminiWrapper(
+         model_name=args.model_video,
+-        temperature=0.0,
++        temperature=evaluation_temperature,
+     )
+     image_model = LiteLLMWrapper(
+         model_name=args.model_image,
+-        temperature=0.0,
++        temperature=evaluation_temperature,
+     )
+ 
+     models = {
+diff --git a/generate_video.py b/generate_video.py
+index 3773dfc..6d82f11 100644
+--- a/generate_video.py
++++ b/generate_video.py
+@@ -28,11 +28,12 @@ from src.core.parse_video import (
+ )
+ from task_generator import get_banned_reasonings
+ from task_generator.prompts_raw import (_code_font_size, _code_disable, _code_limit, _prompt_manim_cheatsheet)
++from src.utils.model_registry import validate_model_name, get_allowed_models
++from src.config.feature_flags import generation_temperature
+ 
+-# Load allowed models list from JSON file
+-allowed_models_path = os.path.join(os.path.dirname(__file__), 'src', 'utils', 'allowed_models.json')
+-with open(allowed_models_path, 'r') as f:
+-    allowed_models = json.load(f).get("allowed_models", [])
++# Exact allow-list (informational; validation also accepts lm_studio/ and
++# openrouter/ prefixed models — see src/utils/model_registry.py)
++allowed_models = get_allowed_models()
+ 
+ load_dotenv(override=True)
+ 
+@@ -666,12 +667,16 @@ class VideoGenerator:
+ 
+ if __name__ == "__main__":
+     parser = argparse.ArgumentParser(description='Generate Manim videos using AI')
+-    parser.add_argument('--model', type=str, choices=allowed_models,
+-                      default='gemini/gemini-1.5-pro-002', help='Select the AI model to use')
++    parser.add_argument('--model', type=validate_model_name,
++                      default='gemini/gemini-1.5-pro-002',
++                      help='Select the AI model to use. Accepts exact names from '
++                           'src/utils/allowed_models.json plus any lm_studio/* or '
++                           'openrouter/* model (e.g. lm_studio/qwen2.5-coder-32b-instruct, '
++                           'openrouter/openai/o3-mini)')
+     parser.add_argument('--topic', type=str, default=None, help='Topic to generate videos for')
+     parser.add_argument('--context', type=str, default=None, help='Context of the topic')
+-    parser.add_argument('--helper_model', type=str, choices=allowed_models,
+-                      default=None, help='Select the helper model to use')
++    parser.add_argument('--helper_model', type=validate_model_name,
++                      default=None, help='Select the helper model to use (same naming rules as --model)')
+     parser.add_argument('--only_gen_vid', action='store_true', help='Only generate videos to existing plans')
+     parser.add_argument('--only_combine', action='store_true', help='Only combine videos')
+     parser.add_argument('--peek_existing_videos', '--peek', action='store_true', help='Peek at existing videos')
+@@ -686,8 +691,11 @@ if __name__ == "__main__":
+     parser.add_argument('--manim_docs_path', type=str, default=Config.MANIM_DOCS_PATH, help="Path to manim docs") # Use Config
+     parser.add_argument('--embedding_model', type=str,
+                        default=Config.EMBEDDING_MODEL, # Use Config
+-                       choices=["azure/text-embedding-3-large", "vertex_ai/text-embedding-005"],
+-                       help='Select the embedding model to use')
++                       help='Select the embedding model to use for RAG. Known-good options: '
++                            '"azure/text-embedding-3-large" (repo default), '
++                            '"vertex_ai/text-embedding-005" (paper configuration), '
++                            'or a local server, e.g. "lm_studio/text-embedding-nomic-embed-text-v1.5". '
++                            'Note: OpenRouter does not provide an embeddings API.')
+     parser.add_argument('--use_context_learning', action='store_true',
+                        help='Use context learning with example Manim code')
+     parser.add_argument('--context_learning_path', type=str,
+@@ -711,23 +719,26 @@ if __name__ == "__main__":
+         verbose = True
+     else:
+         verbose = False
++    # Generation temperature: repo default 0.7, overridable via
++    # TEA_GENERATION_TEMPERATURE (the paper does not specify this value).
++    gen_temperature = generation_temperature()
+     planner_model = LiteLLMWrapper(
+         model_name=args.model,
+-        temperature=0.7,
++        temperature=gen_temperature,
+         print_cost=True,
+         verbose=verbose,
+         use_langfuse=args.use_langfuse
+     )
+     helper_model = LiteLLMWrapper(
+         model_name=args.helper_model if args.helper_model else args.model, # Use helper_model if provided, else planner_model
+-        temperature=0.7,
++        temperature=gen_temperature,
+         print_cost=True,
+         verbose=verbose,
+         use_langfuse=args.use_langfuse
+     )
+     scene_model = LiteLLMWrapper( # Initialize scene_model separately
+         model_name=args.model,
+-        temperature=0.7,
++        temperature=gen_temperature,
+         print_cost=True,
+         verbose=verbose,
+         use_langfuse=args.use_langfuse
+diff --git a/mllm_tools/litellm.py b/mllm_tools/litellm.py
+index 4873494..62ce24e 100644
+--- a/mllm_tools/litellm.py
++++ b/mllm_tools/litellm.py
+@@ -10,11 +10,50 @@ import litellm
+ from litellm import completion, completion_cost
+ from dotenv import load_dotenv
+ 
++from src.config.feature_flags import llm_transport_max_retries
++
+ load_dotenv()
+ 
++# Providers that speak the OpenAI chat-completions dialect for multimodal
++# content (image_url blocks). LM Studio and OpenRouter both proxy the OpenAI
++# format, so vision-capable local models (e.g. Qwen2.5-VL in LM Studio with an
++# mmproj file) and OpenRouter-hosted models receive images the same way GPT
++# models do.
++_OPENAI_COMPATIBLE_PREFIXES = (
++    "openai/",
++    "azure/",
++    "lm_studio/",
++    "openrouter/",
++    "hosted_vllm/",
++    "ollama/",
++)
++
++# Matches OpenAI reasoning ("o-series") models regardless of routing:
++#   o3-mini, o1, openai/o3-mini, azure/o3-mini, openrouter/openai/o3-mini
++_O_SERIES_PATTERN = re.compile(r"^(?:(?:openrouter/)?(?:openai/|azure/))?o\d+(?:[-_].*)?$")
++
++
++def _is_o_series_model(model_name: str) -> bool:
++    """Return True for OpenAI o-series reasoning models (o1/o3/o4...)."""
++    return bool(_O_SERIES_PATTERN.match(model_name))
++
++
++def _is_openai_compatible(model_name: str) -> bool:
++    """True if the provider uses OpenAI-style multimodal message formatting."""
++    return model_name.startswith(_OPENAI_COMPATIBLE_PREFIXES) or "gpt" in model_name
++
++
+ class LiteLLMWrapper:
+-    """Wrapper for LiteLLM to support multiple models and logging"""
+-    
++    """Wrapper for LiteLLM to support multiple models and logging.
++
++    Supported model name examples:
++        gpt-4o, azure/gpt-4o, openai/o3-mini
++        gemini/gemini-2.0-flash-001, vertex_ai/gemini-1.5-pro-002
++        bedrock/anthropic.claude-3-5-sonnet-20240620-v1:0
++        lm_studio/qwen2.5-coder-32b-instruct   (local, via LM_STUDIO_API_BASE)
++        openrouter/openai/o3-mini              (via OPENROUTER_API_KEY)
++    """
++
+     def __init__(
+         self,
+         model_name: str = "gpt-4-vision-preview",
+@@ -22,26 +61,41 @@ class LiteLLMWrapper:
+         print_cost: bool = False,
+         verbose: bool = False,
+         use_langfuse: bool = True,
++        api_base: Optional[str] = None,
++        api_key: Optional[str] = None,
+     ):
+         """
+         Initialize the LiteLLM wrapper
+-        
++
+         Args:
+-            model_name: Name of the model to use (e.g. "azure/gpt-4", "vertex_ai/gemini-pro")
++            model_name: Name of the model to use (e.g. "azure/gpt-4", "vertex_ai/gemini-pro",
++                "lm_studio/<model-id>", "openrouter/<vendor>/<model-id>")
+             temperature: Temperature for completion
+             print_cost: Whether to print the cost of the completion
+             verbose: Whether to print verbose output
+             use_langfuse: Whether to enable Langfuse logging
++            api_base: Optional explicit API base URL. If not provided, provider
++                defaults apply (LM Studio reads LM_STUDIO_API_BASE, OpenRouter
++                reads OPENROUTER_API_BASE / its public endpoint).
++            api_key: Optional explicit API key. If not provided, provider
++                defaults apply (LM_STUDIO_API_KEY, OPENROUTER_API_KEY, ...).
+         """
+         self.model_name = model_name
+         self.temperature = temperature
+         self.print_cost = print_cost
+         self.verbose = verbose
+         self.accumulated_cost = 0
++        self.api_base = api_base
++        self.api_key = api_key
++
++        # LM Studio's OpenAI-compatible server requires *some* API key header;
++        # default one if the user hasn't set it so requests don't 401.
++        if self.model_name.startswith("lm_studio/") and not os.getenv("LM_STUDIO_API_KEY"):
++            os.environ.setdefault("LM_STUDIO_API_KEY", "lm-studio")
+ 
+         if self.verbose:
+             os.environ['LITELLM_LOG'] = 'DEBUG'
+-        
++
+         # Set langfuse callback only if enabled
+         if use_langfuse:
+             litellm.success_callback = ["langfuse"]
+@@ -50,10 +104,10 @@ class LiteLLMWrapper:
+     def _encode_file(self, file_path: Union[str, Image.Image]) -> str:
+         """
+         Encode local file or PIL Image to base64 string
+-        
++
+         Args:
+             file_path: Path to local file or PIL Image object
+-            
++
+         Returns:
+             Base64 encoded file string
+         """
+@@ -68,10 +122,10 @@ class LiteLLMWrapper:
+     def _get_mime_type(self, file_path: str) -> str:
+         """
+         Get the MIME type of a file based on its extension
+-        
++
+         Args:
+             file_path: Path to the file
+-            
++
+         Returns:
+             MIME type as a string (e.g., "image/jpeg", "audio/mp3")
+         """
+@@ -80,22 +134,8 @@ class LiteLLMWrapper:
+             raise ValueError(f"Unsupported file type: {file_path}")
+         return mime_type
+ 
+-    def __call__(self, messages: List[Dict[str, Any]], metadata: Optional[Dict[str, Any]] = None) -> str:
+-        """
+-        Process messages and return completion
+-        
+-        Args:
+-            messages: List of message dictionaries with 'type' and 'content' keys
+-            metadata: Optional metadata to pass to litellm completion, e.g. for Langfuse tracking
+-        
+-        Returns:
+-            Generated text response
+-        """
+-        if metadata is None:
+-            print("No metadata provided, using empty metadata")
+-            metadata = {}
+-        metadata["trace_name"] = f"litellm-completion-{self.model_name}"
+-        # Convert messages to LiteLLM format
++    def _format_messages(self, messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
++        """Convert TEA-style messages into LiteLLM/OpenAI chat messages."""
+         formatted_messages = []
+         for msg in messages:
+             if msg["type"] == "text":
+@@ -118,8 +158,8 @@ class LiteLLMWrapper:
+                         continue
+                 else:
+                     data_url = msg["content"]
+-                
+-                # Append the formatted message based on the model
++
++                # Append the formatted message based on the model/provider
+                 if "gemini" in self.model_name:
+                     formatted_messages.append({
+                         "role": "user",
+@@ -130,30 +170,70 @@ class LiteLLMWrapper:
+                             }
+                         ]
+                     })
+-                elif "gpt" in self.model_name:
+-                    # GPT and other models expect a different format
++                elif _is_openai_compatible(self.model_name):
++                    # OpenAI-compatible providers (OpenAI, Azure, LM Studio,
++                    # OpenRouter, ...) accept images only.
+                     if msg["type"] == "image":
+-                        # Default format for images and videos in GPT
+                         formatted_messages.append({
+                             "role": "user",
+                             "content": [
+                                 {
+-                                    "type": f"image_url", 
+-                                    f"{msg['type']}_url": {
++                                    "type": "image_url",
++                                    "image_url": {
+                                         "url": data_url,
+-                                        "detail": "high"  
++                                        "detail": "high"
+                                     }
+                                 }
+                             ]
+                         })
+                     else:
+-                        raise ValueError("For GPT, only text and image inferencing are supported")
++                        raise ValueError(
++                            f"For OpenAI-compatible provider ({self.model_name}), "
++                            "only text and image inputs are supported"
++                        )
+                 else:
+-                    raise ValueError("Only support Gemini and Gpt for Multimodal capability now")
++                    raise ValueError(
++                        f"Multimodal input is not supported for model {self.model_name}. "
++                        "Use a Gemini model or an OpenAI-compatible provider "
++                        "(gpt-*, openai/, azure/, lm_studio/, openrouter/)."
++                    )
++        return formatted_messages
++
++    def _completion_kwargs(self) -> Dict[str, Any]:
++        """Provider/routing kwargs shared by all completion calls."""
++        kwargs: Dict[str, Any] = {
++            "max_retries": llm_transport_max_retries(),
++        }
++        if self.api_base:
++            kwargs["api_base"] = self.api_base
++        if self.api_key:
++            kwargs["api_key"] = self.api_key
++        return kwargs
++
++    def __call__(self, messages: List[Dict[str, Any]], metadata: Optional[Dict[str, Any]] = None) -> str:
++        """
++        Process messages and return completion
++
++        Args:
++            messages: List of message dictionaries with 'type' and 'content' keys
++            metadata: Optional metadata to pass to litellm completion, e.g. for Langfuse tracking
++
++        Returns:
++            Generated text response
++        """
++        if metadata is None:
++            print("No metadata provided, using empty metadata")
++            metadata = {}
++        metadata["trace_name"] = f"litellm-completion-{self.model_name}"
++        # Convert messages to LiteLLM format
++        formatted_messages = self._format_messages(messages)
+ 
+         try:
+-            # if it's openai o series model, set temperature to None and reasoning_effort to "medium"
+-            if (re.match(r"^o\d+.*$", self.model_name) or re.match(r"^openai/o.*$", self.model_name)):
++            # OpenAI o-series models reject a temperature parameter; run them
++            # with reasoning_effort="medium" (matches the paper's
++            # "o3-mini (medium)" configuration). Applies to direct OpenAI,
++            # Azure, and OpenRouter routing of o-series models.
++            if _is_o_series_model(self.model_name):
+                 self.temperature = None
+                 self.reasoning_effort = "medium"
+                 response = completion(
+@@ -162,7 +242,7 @@ class LiteLLMWrapper:
+                     temperature=self.temperature,
+                     reasoning_effort=self.reasoning_effort,
+                     metadata=metadata,
+-                    max_retries=99
++                    **self._completion_kwargs()
+                 )
+             else:
+                 response = completion(
+@@ -170,24 +250,26 @@ class LiteLLMWrapper:
+                     messages=formatted_messages,
+                     temperature=self.temperature,
+                     metadata=metadata,
+-                    max_retries=99
++                    **self._completion_kwargs()
+                 )
+             if self.print_cost:
+-                # pass your response from completion to completion_cost
+-                cost = completion_cost(completion_response=response)
+-                formatted_string = f"Cost: ${float(cost):.10f}"
+-                # print(formatted_string)
++                # Cost lookup fails for models LiteLLM doesn't know prices for
++                # (e.g. anything served from LM Studio). Treat those as $0.
++                try:
++                    cost = completion_cost(completion_response=response)
++                except Exception:
++                    cost = 0.0
+                 self.accumulated_cost += cost
+                 print(f"Accumulated Cost: ${self.accumulated_cost:.10f}")
+-                
++
+             content = response.choices[0].message.content
+             if content is None:
+                 print(f"Got null response from model. Full response: {response}")
+             return content
+-        
++
+         except Exception as e:
+             print(f"Error in model completion: {e}")
+             return str(e)
+-        
++
+ if __name__ == "__main__":
+-    pass
+\ No newline at end of file
++    pass
+diff --git a/requirements-dev.txt b/requirements-dev.txt
+new file mode 100644
+index 0000000..805cf3f
+--- /dev/null
++++ b/requirements-dev.txt
+@@ -0,0 +1,2 @@
++# Development/test dependencies for TheoremExplainAgent (local-model fork)
++pytest~=8.0
+diff --git a/src/config/config.py b/src/config/config.py
+index 5e1d7c5..5623763 100644
+--- a/src/config/config.py
++++ b/src/config/config.py
+@@ -1,16 +1,36 @@
+ import os
+ from dotenv import load_dotenv
+ 
++from src.config.feature_flags import use_paper_embeddings, PAPER_EMBEDDING_MODEL
++
+ # Load environment variables from .env file
+ load_dotenv()
+ 
++
++def _default_embedding_model() -> str:
++    """Resolve the default embedding model.
++
++    Precedence:
++        1. TEA_EMBEDDING_MODEL env var (explicit override, e.g. a local
++           LM Studio embedding model: "lm_studio/text-embedding-nomic-embed-text-v1.5")
++        2. TEA_PAPER_EMBEDDINGS=1 -> the paper's model (vertex_ai/text-embedding-005)
++        3. Repo default (azure/text-embedding-3-large)
++    """
++    explicit = os.getenv("TEA_EMBEDDING_MODEL")
++    if explicit:
++        return explicit
++    if use_paper_embeddings():
++        return PAPER_EMBEDDING_MODEL
++    return "azure/text-embedding-3-large"
++
++
+ class Config:
+     OUTPUT_DIR = "output"
+     THEOREMS_PATH = os.path.join("data", "easy_20.json")
+     CONTEXT_LEARNING_PATH = "data/context_learning"
+     CHROMA_DB_PATH = "data/rag/chroma_db"
+     MANIM_DOCS_PATH = "data/rag/manim_docs"
+-    EMBEDDING_MODEL = "azure/text-embedding-3-large"
++    EMBEDDING_MODEL = _default_embedding_model()
+     
+     # Kokoro TTS configurations
+     KOKORO_MODEL_PATH = os.getenv('KOKORO_MODEL_PATH')
+diff --git a/src/config/feature_flags.py b/src/config/feature_flags.py
+new file mode 100644
+index 0000000..34eaea6
+--- /dev/null
++++ b/src/config/feature_flags.py
+@@ -0,0 +1,80 @@
++"""Centralized feature flags for TheoremExplainAgent.
++
++All flags are read from environment variables at *call time* (not import
++time) so that tests and long-running processes can toggle behavior without
++re-importing modules.
++
++Replication flags (see REPLICATION_NOTES.md):
++    TEA_PAPER_EMBEDDINGS      -> use the paper's embedding model
++                                 (vertex_ai/text-embedding-005) as the default
++                                 instead of the repo default
++                                 (azure/text-embedding-3-large).
++    TEA_PAPER_EVAL_MODELS     -> use the paper's evaluation model defaults
++                                 (GPT-4o for text/image, Gemini 2.0 Flash for
++                                 video) instead of the repo defaults
++                                 (azure/gpt-4o, gemini-1.5-pro-002).
++
++Behavioral knobs (repo defaults preserved when unset):
++    TEA_GENERATION_TEMPERATURE -> temperature for planner/coder/helper models
++                                  (repo default: 0.7; the paper does not
++                                  specify a generation temperature).
++    TEA_EVAL_TEMPERATURE       -> temperature for evaluation models
++                                  (repo + paper default: 0.0, greedy).
++    TEA_LLM_MAX_RETRIES        -> transport-level retry count passed to
++                                  litellm.completion (repo default: 99).
++                                  Lower this for local servers where a hard
++                                  failure should surface quickly.
++"""
++
++import os
++
++_TRUTHY = {"1", "true", "yes", "on"}
++
++
++def env_flag(name: str, default: bool = False) -> bool:
++    """Return True if the environment variable `name` is set to a truthy value."""
++    raw = os.getenv(name)
++    if raw is None:
++        return default
++    return raw.strip().lower() in _TRUTHY
++
++
++def env_float(name: str, default: float) -> float:
++    raw = os.getenv(name)
++    if raw is None or raw.strip() == "":
++        return default
++    return float(raw)
++
++
++def env_int(name: str, default: int) -> int:
++    raw = os.getenv(name)
++    if raw is None or raw.strip() == "":
++        return default
++    return int(raw)
++
++
++def use_paper_embeddings() -> bool:
++    return env_flag("TEA_PAPER_EMBEDDINGS")
++
++
++def use_paper_eval_models() -> bool:
++    return env_flag("TEA_PAPER_EVAL_MODELS")
++
++
++def generation_temperature() -> float:
++    return env_float("TEA_GENERATION_TEMPERATURE", 0.7)
++
++
++def eval_temperature() -> float:
++    return env_float("TEA_EVAL_TEMPERATURE", 0.0)
++
++
++def llm_transport_max_retries() -> int:
++    return env_int("TEA_LLM_MAX_RETRIES", 99)
++
++
++# --- Paper-default constants (see REPLICATION_NOTES.md) ---
++PAPER_EMBEDDING_MODEL = "vertex_ai/text-embedding-005"
++PAPER_TEXT_EVAL_MODEL = "gpt-4o"
++PAPER_IMAGE_EVAL_MODEL = "gpt-4o"
++PAPER_VIDEO_EVAL_MODEL = "gemini/gemini-2.0-flash-001"
+diff --git a/src/rag/vector_store.py b/src/rag/vector_store.py
+index 850517e..d38301a 100644
+--- a/src/rag/vector_store.py
++++ b/src/rag/vector_store.py
+@@ -115,6 +115,18 @@ class RAGVectorStore:
+         class LiteLLMEmbeddings(Embeddings):
+             def __init__(self, embedding_model):
+                 self.embedding_model = embedding_model
++                # LM Studio's OpenAI-compatible endpoint expects an API key
++                # header; default one if unset so local embedding calls work.
++                if self.embedding_model.startswith("lm_studio/") and not os.getenv("LM_STUDIO_API_KEY"):
++                    os.environ.setdefault("LM_STUDIO_API_KEY", "lm-studio")
++
++            def _embedding_kwargs(self) -> dict:
++                # task_type is a Vertex-only parameter; sending it (even as
++                # None) to OpenAI-compatible providers such as LM Studio can
++                # cause request errors, so only include it where valid.
++                if self.embedding_model == "vertex_ai/text-embedding-005":
++                    return {"task_type": "CODE_RETRIEVAL_QUERY"}
++                return {}
+ 
+             def embed_documents(self, texts: list[str]) -> list[list[float]]:
+                 litellm.success_callback = []
+@@ -122,7 +134,7 @@ class RAGVectorStore:
+                 response = embedding(
+                     model=self.embedding_model,
+                     input=texts,
+-                    task_type="CODE_RETRIEVAL_QUERY" if self.embedding_model == "vertex_ai/text-embedding-005" else None
++                    **self._embedding_kwargs()
+                 )
+                 litellm.success_callback = ["langfuse"]
+                 litellm.failure_callback = ["langfuse"]
+@@ -134,7 +146,7 @@ class RAGVectorStore:
+                 response = embedding(
+                     model=self.embedding_model,
+                     input=[text],
+-                    task_type="CODE_RETRIEVAL_QUERY" if self.embedding_model == "vertex_ai/text-embedding-005" else None
++                    **self._embedding_kwargs()
+                 )
+                 litellm.success_callback = ["langfuse"]
+                 litellm.failure_callback = ["langfuse"]
+diff --git a/src/utils/allowed_models.json b/src/utils/allowed_models.json
+index 2ca44ee..3627e07 100644
+--- a/src/utils/allowed_models.json
++++ b/src/utils/allowed_models.json
+@@ -14,5 +14,9 @@
+     "bedrock/anthropic.claude-3-5-sonnet-20241022-v2:0",
+     "bedrock/anthropic.claude-3-5-haiku-20241022-v1:0",
+     "bedrock/us.anthropic.claude-3-7-sonnet-20250219-v1:0"
++  ],
++  "allowed_model_prefixes": [
++    "lm_studio/",
++    "openrouter/"
+   ]
+-}
+\ No newline at end of file
++}
+diff --git a/src/utils/model_registry.py b/src/utils/model_registry.py
+new file mode 100644
+index 0000000..231bf2f
+--- /dev/null
++++ b/src/utils/model_registry.py
+@@ -0,0 +1,94 @@
++"""Model name validation for TheoremExplainAgent.
++
++The upstream repo restricts --model choices to an exact allow-list in
++src/utils/allowed_models.json. To support local models (LM Studio) and
++aggregators (OpenRouter) — where the model name after the provider prefix is
++arbitrary — this module allows any model whose name starts with one of the
++prefixes in the "allowed_model_prefixes" key of the same JSON file, in
++addition to the exact allow-list.
++
++Provider prefixes are resolved by LiteLLM:
++    lm_studio/<model-id>            e.g. lm_studio/qwen2.5-coder-32b-instruct
++        Reads LM_STUDIO_API_BASE (e.g. http://localhost:1234/v1) and
++        LM_STUDIO_API_KEY (any non-empty string, LM Studio ignores it).
++    openrouter/<vendor>/<model-id>  e.g. openrouter/openai/o3-mini
++        Reads OPENROUTER_API_KEY (and optional OPENROUTER_API_BASE).
++"""
++
++import argparse
++import json
++import os
++from functools import lru_cache
++from typing import Dict, List
++
++_ALLOWED_MODELS_PATH = os.path.join(os.path.dirname(__file__), "allowed_models.json")
++
++
++@lru_cache(maxsize=1)
++def _load_registry() -> Dict[str, List[str]]:
++    with open(_ALLOWED_MODELS_PATH, "r") as f:
++        data = json.load(f)
++    return {
++        "allowed_models": data.get("allowed_models", []),
++        "allowed_model_prefixes": data.get("allowed_model_prefixes", []),
++    }
++
++
++def get_allowed_models() -> List[str]:
++    """Exact model names in the allow-list."""
++    return list(_load_registry()["allowed_models"])
++
++
++def get_allowed_prefixes() -> List[str]:
++    """Provider prefixes for which any model id is allowed."""
++    return list(_load_registry()["allowed_model_prefixes"])
++
++
++def is_model_allowed(model_name: str) -> bool:
++    """Return True if `model_name` is in the allow-list or matches an allowed prefix."""
++    if not model_name:
++        return False
++    registry = _load_registry()
++    if model_name in registry["allowed_models"]:
++        return True
++    return any(
++        model_name.startswith(prefix) and len(model_name) > len(prefix)
++        for prefix in registry["allowed_model_prefixes"]
++    )
++
++
++def validate_model_name(model_name: str) -> str:
++    """argparse `type=` validator: returns the name or raises ArgumentTypeError."""
++    if is_model_allowed(model_name):
++        return model_name
++    registry = _load_registry()
++    raise argparse.ArgumentTypeError(
++        f"Invalid model {model_name!r}. Allowed exact names: "
++        f"{registry['allowed_models']}. Also allowed: any model starting with "
++        f"one of the prefixes {registry['allowed_model_prefixes']} "
++        f"(e.g. 'lm_studio/qwen2.5-coder-32b-instruct', 'openrouter/openai/o3-mini')."
++    )
++
++
++def validate_video_eval_model(model_name: str) -> str:
++    """argparse validator for video-evaluation models.
++
++    Video evaluation (the Visual Consistency metric) requires native video
++    file input, which only Gemini models support among the wired-up
++    providers. LM Studio / OpenRouter models cannot accept raw video input,
++    so video evaluation stays on Gemini regardless of which models generate
++    the videos.
++    """
++    if model_name.startswith("gemini/") and len(model_name) > len("gemini/"):
++        return model_name
++    raise argparse.ArgumentTypeError(
++        f"Invalid video evaluation model {model_name!r}: must be a 'gemini/...' "
++        "model because the Visual Consistency metric requires native video "
++        "input, which OpenAI-compatible providers (LM Studio, OpenRouter) do "
++        "not support."
++    )
++
++
++def clear_cache() -> None:
++    """Clear the cached registry (useful in tests)."""
++    _load_registry.cache_clear()
+diff --git a/tests/conftest.py b/tests/conftest.py
+new file mode 100644
+index 0000000..a08c41a
+--- /dev/null
++++ b/tests/conftest.py
+@@ -0,0 +1,44 @@
++"""Pytest configuration for TheoremExplainAgent tests.
++
++Adds the repo root to sys.path so tests can be run from anywhere with
++`pytest tests/`, and stubs heavy optional third-party modules that some
++modules import at top level but that the tests never actually exercise
++(Google GenAI / Vertex SDKs). If the real packages are installed they are
++used as-is.
++"""
++
++import os
++import sys
++import types
++
++REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++if REPO_ROOT not in sys.path:
++    sys.path.insert(0, REPO_ROOT)
++
++
++def _stub_module(name: str, **attrs):
++    """Insert a stub module into sys.modules if the real one is unavailable."""
++    try:
++        __import__(name)
++        return
++    except Exception:
++        pass
++    mod = types.ModuleType(name)
++    for key, value in attrs.items():
++        setattr(mod, key, value)
++    sys.modules[name] = mod
++
++
++# mllm_tools.utils imports these at module scope; only GeminiWrapper /
++# VertexAIWrapper construction actually needs them, which tests never do.
++_stub_module("google")
++_stub_module("google.generativeai", configure=lambda **kw: None, GenerativeModel=object)
++_stub_module("vertexai", init=lambda **kw: None)
++_stub_module(
++    "vertexai.generative_models",
++    GenerativeModel=object,
++    Part=object,
++)
++_stub_module("google.auth", default=lambda *a, **kw: (None, None))
++_stub_module("google.auth.transport")
++_stub_module("google.auth.transport.requests")
+diff --git a/tests/test_existing_functionality.py b/tests/test_existing_functionality.py
+new file mode 100644
+index 0000000..91408b5
+--- /dev/null
++++ b/tests/test_existing_functionality.py
+@@ -0,0 +1,135 @@
++"""Tests for pre-existing key functionality across the codebase.
++
++Covers the pure-Python plumbing the pipeline depends on: JSON/code
++extraction, evaluation score handling, prompt assembly, and input
++preparation for the multimodal wrappers.
++"""
++
++import math
++
++import pytest
++
++from eval_suite.utils import (
++    calculate_geometric_mean,
++    convert_score_fields,
++    extract_json as eval_extract_json,
++)
++from src.utils.utils import _extract_code, extract_json as core_extract_json
++from task_generator import (
++    get_banned_reasonings,
++    get_prompt_scene_plan,
++    get_prompt_scene_vision_storyboard,
++)
++from mllm_tools.utils import (
++    _prepare_text_inputs,
++    _prepare_text_image_inputs,
++)
++
++
++class TestEvalSuiteUtils:
++    def test_extract_json_direct(self):
++        assert eval_extract_json('{"score": 1}') == {"score": 1}
++
++    def test_extract_json_from_json_code_block(self):
++        response = 'Here you go:\n```json\n{"evaluation": {"score": 2}}\n```\ndone'
++        assert eval_extract_json(response) == {"evaluation": {"score": 2}}
++
++    def test_extract_json_from_bare_code_block(self):
++        response = '```\n{"score": 3}\n```'
++        assert eval_extract_json(response) == {"score": 3}
++
++    def test_extract_json_failure_raises(self):
++        with pytest.raises(ValueError):
++            eval_extract_json("no json here at all")
++
++    def test_convert_score_fields_recursive(self):
++        data = {
++            "accuracy": {"score": "3", "comment": "ok"},
++            "layout": {"score": 2},
++        }
++        converted = convert_score_fields(data)
++        assert converted["accuracy"]["score"] == 3
++        assert isinstance(converted["accuracy"]["score"], int)
++        assert converted["layout"]["score"] == 2
++
++    def test_convert_score_fields_invalid_raises(self):
++        with pytest.raises(ValueError):
++            convert_score_fields({"score": "three"})
++
++    def test_geometric_mean_basic(self):
++        # Overall score in the paper is the geometric mean of dimensions.
++        assert calculate_geometric_mean([1, 4]) == pytest.approx(2.0)
++        assert calculate_geometric_mean([2, 2, 2]) == pytest.approx(2.0)
++
++    def test_geometric_mean_ignores_none(self):
++        assert calculate_geometric_mean([4, None, 1]) == pytest.approx(2.0)
++
++    def test_geometric_mean_empty_or_all_none(self):
++        assert calculate_geometric_mean([]) == 0.0
++        assert calculate_geometric_mean([None, None]) == 0.0
++
++
++class TestCoreUtils:
++    def test_extract_code_from_python_block(self):
++        text = "intro\n```python\nprint('hi')\n```\noutro"
++        assert _extract_code(text) == "print('hi')"
++
++    def test_extract_code_multiple_blocks_joined(self):
++        text = "```python\na = 1\n```\nmiddle\n```python\nb = 2\n```"
++        assert _extract_code(text) == "a = 1\n\nb = 2"
++
++    def test_extract_code_no_block_returns_all(self):
++        assert _extract_code("just code, no fences") == "just code, no fences"
++
++    def test_extract_code_non_python_fence_returns_empty(self):
++        # A response with only non-python fences yields empty (upstream behavior).
++        assert _extract_code("```text\nnope\n```") == ""
++
++    def test_core_extract_json_fallback_returns_empty_list(self):
++        # Unlike eval_suite.extract_json, the core version warns and returns [].
++        assert core_extract_json("garbage") == []
++
++
++class TestTaskGenerator:
++    def test_banned_reasonings_nonempty_list(self):
++        banned = get_banned_reasonings()
++        assert isinstance(banned, list)
++        assert len(banned) > 0
++        assert all(isinstance(b, str) for b in banned)
++
++    def test_scene_plan_prompt_formatting(self):
++        prompt = get_prompt_scene_plan("Pythagorean Theorem", "a^2+b^2=c^2")
++        assert "Pythagorean Theorem" in prompt
++        assert "a^2+b^2=c^2" in prompt
++
++    def test_vision_storyboard_prompt_includes_plugins(self):
++        prompt = get_prompt_scene_vision_storyboard(
++            scene_number=1,
++            topic="Bubble Sort",
++            description="sorting",
++            scene_outline="<outline/>",
++            relevant_plugins=["manim_dsa", "manim_ml"],
++        )
++        assert "Bubble Sort" in prompt
++        assert "manim_dsa, manim_ml" in prompt
++
++
++class TestMllmInputPreparation:
++    def test_prepare_text_inputs_from_string(self):
++        assert _prepare_text_inputs("hello") == [
++            {"type": "text", "content": "hello"}
++        ]
++
++    def test_prepare_text_inputs_from_list(self):
++        result = _prepare_text_inputs(["a", "b"])
++        assert result == [
++            {"type": "text", "content": "a"},
++            {"type": "text", "content": "b"},
++        ]
++
++    def test_prepare_text_image_inputs(self):
++        result = _prepare_text_image_inputs("caption", "/tmp/img.png")
++        assert result == [
++            {"type": "text", "content": "caption"},
++            {"type": "image", "content": "/tmp/img.png"},
++        ]
+diff --git a/tests/test_feature_flags.py b/tests/test_feature_flags.py
+new file mode 100644
+index 0000000..6bd9cdc
+--- /dev/null
++++ b/tests/test_feature_flags.py
+@@ -0,0 +1,98 @@
++"""Tests for src/config/feature_flags.py and Config embedding resolution."""
++
++import importlib
++
++import pytest
++
++from src.config import feature_flags
++
++
++class TestEnvFlag:
++    @pytest.mark.parametrize("value", ["1", "true", "TRUE", "yes", "on", " On "])
++    def test_truthy_values(self, monkeypatch, value):
++        monkeypatch.setenv("TEA_TEST_FLAG", value)
++        assert feature_flags.env_flag("TEA_TEST_FLAG") is True
++
++    @pytest.mark.parametrize("value", ["0", "false", "no", "off", "", "banana"])
++    def test_falsy_values(self, monkeypatch, value):
++        monkeypatch.setenv("TEA_TEST_FLAG", value)
++        assert feature_flags.env_flag("TEA_TEST_FLAG") is False
++
++    def test_default_when_unset(self, monkeypatch):
++        monkeypatch.delenv("TEA_TEST_FLAG", raising=False)
++        assert feature_flags.env_flag("TEA_TEST_FLAG") is False
++        assert feature_flags.env_flag("TEA_TEST_FLAG", default=True) is True
++
++
++class TestNumericEnv:
++    def test_env_float_default_and_override(self, monkeypatch):
++        monkeypatch.delenv("TEA_GENERATION_TEMPERATURE", raising=False)
++        assert feature_flags.generation_temperature() == pytest.approx(0.7)
++        monkeypatch.setenv("TEA_GENERATION_TEMPERATURE", "0.2")
++        assert feature_flags.generation_temperature() == pytest.approx(0.2)
++
++    def test_eval_temperature_default_is_greedy(self, monkeypatch):
++        monkeypatch.delenv("TEA_EVAL_TEMPERATURE", raising=False)
++        assert feature_flags.eval_temperature() == pytest.approx(0.0)
++
++    def test_llm_transport_max_retries(self, monkeypatch):
++        monkeypatch.delenv("TEA_LLM_MAX_RETRIES", raising=False)
++        assert feature_flags.llm_transport_max_retries() == 99  # repo default
++        monkeypatch.setenv("TEA_LLM_MAX_RETRIES", "2")
++        assert feature_flags.llm_transport_max_retries() == 2
++
++
++class TestReplicationFlags:
++    def test_paper_flags_default_off(self, monkeypatch):
++        monkeypatch.delenv("TEA_PAPER_EMBEDDINGS", raising=False)
++        monkeypatch.delenv("TEA_PAPER_EVAL_MODELS", raising=False)
++        assert feature_flags.use_paper_embeddings() is False
++        assert feature_flags.use_paper_eval_models() is False
++
++    def test_paper_flags_toggle_on(self, monkeypatch):
++        monkeypatch.setenv("TEA_PAPER_EMBEDDINGS", "1")
++        monkeypatch.setenv("TEA_PAPER_EVAL_MODELS", "1")
++        assert feature_flags.use_paper_embeddings() is True
++        assert feature_flags.use_paper_eval_models() is True
++
++    def test_paper_constants(self):
++        assert feature_flags.PAPER_EMBEDDING_MODEL == "vertex_ai/text-embedding-005"
++        assert feature_flags.PAPER_VIDEO_EVAL_MODEL == "gemini/gemini-2.0-flash-001"
++
++
++class TestConfigEmbeddingDefault:
++    def _reload_config(self):
++        import src.config.config as config_module
++
++        return importlib.reload(config_module)
++
++    def test_repo_default(self, monkeypatch):
++        monkeypatch.delenv("TEA_EMBEDDING_MODEL", raising=False)
++        monkeypatch.delenv("TEA_PAPER_EMBEDDINGS", raising=False)
++        cfg = self._reload_config()
++        assert cfg.Config.EMBEDDING_MODEL == "azure/text-embedding-3-large"
++
++    def test_paper_flag_switches_to_vertex(self, monkeypatch):
++        monkeypatch.delenv("TEA_EMBEDDING_MODEL", raising=False)
++        monkeypatch.setenv("TEA_PAPER_EMBEDDINGS", "1")
++        cfg = self._reload_config()
++        assert cfg.Config.EMBEDDING_MODEL == "vertex_ai/text-embedding-005"
++
++    def test_explicit_override_wins(self, monkeypatch):
++        monkeypatch.setenv("TEA_PAPER_EMBEDDINGS", "1")
++        monkeypatch.setenv(
++            "TEA_EMBEDDING_MODEL", "lm_studio/text-embedding-nomic-embed-text-v1.5"
++        )
++        cfg = self._reload_config()
++        assert (
++            cfg.Config.EMBEDDING_MODEL
++            == "lm_studio/text-embedding-nomic-embed-text-v1.5"
++        )
++
++    def teardown_method(self):
++        # Restore config module to a clean state for other tests.
++        import os
++
++        os.environ.pop("TEA_PAPER_EMBEDDINGS", None)
++        os.environ.pop("TEA_EMBEDDING_MODEL", None)
++        self._reload_config()
+diff --git a/tests/test_litellm_wrapper.py b/tests/test_litellm_wrapper.py
+new file mode 100644
+index 0000000..44b7dfb
+--- /dev/null
++++ b/tests/test_litellm_wrapper.py
+@@ -0,0 +1,217 @@
++"""Tests for mllm_tools/litellm.py (LiteLLMWrapper)."""
++
++import os
++from types import SimpleNamespace
++from unittest.mock import patch
++
++import pytest
++from PIL import Image
++
++import mllm_tools.litellm as litellm_module
++from mllm_tools.litellm import (
++    LiteLLMWrapper,
++    _is_o_series_model,
++    _is_openai_compatible,
++)
++
++
++def _fake_response(content="hello"):
++    message = SimpleNamespace(content=content)
++    choice = SimpleNamespace(message=message)
++    return SimpleNamespace(choices=[choice])
++
++
++def _wrapper(**kwargs):
++    kwargs.setdefault("use_langfuse", False)
++    return LiteLLMWrapper(**kwargs)
++
++
++class TestOSeriesDetection:
++    @pytest.mark.parametrize(
++        "name",
++        [
++            "o1",
++            "o3-mini",
++            "o4-mini",
++            "openai/o3-mini",
++            "azure/o3-mini",
++            "openrouter/openai/o3-mini",
++            "openrouter/openai/o1",
++        ],
++    )
++    def test_o_series_models_detected(self, name):
++        assert _is_o_series_model(name)
++
++    @pytest.mark.parametrize(
++        "name",
++        [
++            "gpt-4o",
++            "azure/gpt-4o",
++            "gemini/gemini-2.0-flash-001",
++            "lm_studio/o3-mini",  # local model that happens to share the name
++            "openrouter/qwen/qwq-32b",
++            "ollama/llama3",
++            "bedrock/anthropic.claude-3-5-sonnet-20240620-v1:0",
++        ],
++    )
++    def test_non_o_series_models_not_detected(self, name):
++        assert not _is_o_series_model(name)
++
++
++class TestOpenAICompatibleDetection:
++    @pytest.mark.parametrize(
++        "name",
++        [
++            "gpt-4o",
++            "azure/gpt-4o",
++            "openai/o3-mini",
++            "lm_studio/qwen2.5-vl-7b",
++            "openrouter/openai/gpt-4o",
++        ],
++    )
++    def test_openai_compatible(self, name):
++        assert _is_openai_compatible(name)
++
++    @pytest.mark.parametrize(
++        "name",
++        ["gemini/gemini-2.0-flash-001", "vertex_ai/gemini-1.5-pro-002"],
++    )
++    def test_not_openai_compatible(self, name):
++        assert not _is_openai_compatible(name)
++
++
++class TestMessageFormatting:
++    def test_text_message(self):
++        wrapper = _wrapper(model_name="lm_studio/qwen2.5-coder-32b-instruct")
++        formatted = wrapper._format_messages([{"type": "text", "content": "hi"}])
++        assert formatted == [
++            {"role": "user", "content": [{"type": "text", "text": "hi"}]}
++        ]
++
++    def test_image_message_lm_studio_uses_openai_format(self):
++        wrapper = _wrapper(model_name="lm_studio/qwen2.5-vl-7b")
++        img = Image.new("RGB", (4, 4))
++        formatted = wrapper._format_messages([{"type": "image", "content": img}])
++        assert len(formatted) == 1
++        block = formatted[0]["content"][0]
++        assert block["type"] == "image_url"
++        assert block["image_url"]["url"].startswith("data:image/png;base64,")
++        assert block["image_url"]["detail"] == "high"
++
++    def test_image_message_openrouter_uses_openai_format(self):
++        wrapper = _wrapper(model_name="openrouter/openai/gpt-4o")
++        img = Image.new("RGB", (4, 4))
++        formatted = wrapper._format_messages([{"type": "image", "content": img}])
++        assert formatted[0]["content"][0]["type"] == "image_url"
++
++    def test_image_message_gemini_format_unchanged(self):
++        wrapper = _wrapper(model_name="gemini/gemini-2.0-flash-001")
++        img = Image.new("RGB", (4, 4))
++        formatted = wrapper._format_messages([{"type": "image", "content": img}])
++        block = formatted[0]["content"][0]
++        assert block["type"] == "image_url"
++        # Gemini format uses a bare data URL, not the {"url": ...} dict.
++        assert isinstance(block["image_url"], str)
++        assert block["image_url"].startswith("data:image/png;base64,")
++
++    def test_video_message_rejected_for_openai_compatible(self):
++        wrapper = _wrapper(model_name="lm_studio/qwen2.5-vl-7b")
++        with pytest.raises(ValueError):
++            wrapper._format_messages(
++                [{"type": "video", "content": "https://example.com/x.mp4"}]
++            )
++
++    def test_multimodal_rejected_for_unknown_provider(self):
++        wrapper = _wrapper(model_name="bedrock/anthropic.claude-3-5-sonnet-20240620-v1:0")
++        with pytest.raises(ValueError):
++            wrapper._format_messages(
++                [{"type": "image", "content": "https://example.com/x.png"}]
++            )
++
++
++class TestCompletionCalls:
++    def test_standard_model_passes_temperature_and_retries(self, monkeypatch):
++        monkeypatch.setenv("TEA_LLM_MAX_RETRIES", "3")
++        wrapper = _wrapper(
++            model_name="lm_studio/qwen2.5-coder-32b-instruct", temperature=0.4
++        )
++        with patch.object(
++            litellm_module, "completion", return_value=_fake_response("ok")
++        ) as mock_completion:
++            result = wrapper([{"type": "text", "content": "hi"}], metadata={})
++        assert result == "ok"
++        kwargs = mock_completion.call_args.kwargs
++        assert kwargs["model"] == "lm_studio/qwen2.5-coder-32b-instruct"
++        assert kwargs["temperature"] == 0.4
++        assert kwargs["max_retries"] == 3
++        assert "reasoning_effort" not in kwargs
++
++    def test_o_series_uses_reasoning_effort_medium(self):
++        wrapper = _wrapper(model_name="openrouter/openai/o3-mini", temperature=0.7)
++        with patch.object(
++            litellm_module, "completion", return_value=_fake_response("ok")
++        ) as mock_completion:
++            result = wrapper([{"type": "text", "content": "hi"}], metadata={})
++        assert result == "ok"
++        kwargs = mock_completion.call_args.kwargs
++        assert kwargs["temperature"] is None
++        assert kwargs["reasoning_effort"] == "medium"
++
++    def test_api_base_and_key_passthrough(self):
++        wrapper = _wrapper(
++            model_name="lm_studio/some-model",
++            api_base="http://127.0.0.1:5678/v1",
++            api_key="abc",
++        )
++        with patch.object(
++            litellm_module, "completion", return_value=_fake_response("ok")
++        ) as mock_completion:
++            wrapper([{"type": "text", "content": "hi"}], metadata={})
++        kwargs = mock_completion.call_args.kwargs
++        assert kwargs["api_base"] == "http://127.0.0.1:5678/v1"
++        assert kwargs["api_key"] == "abc"
++
++    def test_cost_lookup_failure_is_tolerated(self):
++        # Local models are unknown to LiteLLM's price map; completion_cost
++        # raises. The wrapper must still return the content.
++        wrapper = _wrapper(model_name="lm_studio/some-model", print_cost=True)
++        with patch.object(
++            litellm_module, "completion", return_value=_fake_response("content!")
++        ), patch.object(
++            litellm_module,
++            "completion_cost",
++            side_effect=Exception("model not mapped"),
++        ):
++            result = wrapper([{"type": "text", "content": "hi"}], metadata={})
++        assert result == "content!"
++        assert wrapper.accumulated_cost == 0
++
++    def test_exception_returns_error_string(self):
++        # Preserves upstream behavior: errors are stringified, not raised.
++        wrapper = _wrapper(model_name="gpt-4o")
++        with patch.object(
++            litellm_module, "completion", side_effect=RuntimeError("boom")
++        ):
++            result = wrapper([{"type": "text", "content": "hi"}], metadata={})
++        assert "boom" in result
++
++    def test_metadata_trace_name_set(self):
++        wrapper = _wrapper(model_name="gpt-4o")
++        with patch.object(
++            litellm_module, "completion", return_value=_fake_response("ok")
++        ) as mock_completion:
++            wrapper([{"type": "text", "content": "hi"}], metadata={})
++        metadata = mock_completion.call_args.kwargs["metadata"]
++        assert metadata["trace_name"] == "litellm-completion-gpt-4o"
++
++
++class TestLMStudioDefaults:
++    def test_lm_studio_api_key_defaulted(self, monkeypatch):
++        monkeypatch.delenv("LM_STUDIO_API_KEY", raising=False)
++        _wrapper(model_name="lm_studio/some-model")
++        assert os.environ.get("LM_STUDIO_API_KEY") == "lm-studio"
++
++    def test_existing_lm_studio_api_key_untouched(self, monkeypatch):
++        monkeypatch.setenv("LM_STUDIO_API_KEY", "custom")
++        _wrapper(model_name="lm_studio/some-model")
++        assert os.environ.get("LM_STUDIO_API_KEY") == "custom"
+diff --git a/tests/test_model_registry.py b/tests/test_model_registry.py
+new file mode 100644
+index 0000000..1729d36
+--- /dev/null
++++ b/tests/test_model_registry.py
+@@ -0,0 +1,94 @@
++"""Tests for src/utils/model_registry.py."""
++
++import argparse
++
++import pytest
++
++from src.utils import model_registry
++from src.utils.model_registry import (
++    get_allowed_models,
++    get_allowed_prefixes,
++    is_model_allowed,
++    validate_model_name,
++    validate_video_eval_model,
++)
++
++
++class TestAllowList:
++    def test_exact_models_still_allowed(self):
++        # Every model shipped in allowed_models.json must validate.
++        for name in get_allowed_models():
++            assert is_model_allowed(name), name
++
++    def test_prefixes_present(self):
++        prefixes = get_allowed_prefixes()
++        assert "lm_studio/" in prefixes
++        assert "openrouter/" in prefixes
++
++    @pytest.mark.parametrize(
++        "name",
++        [
++            "lm_studio/qwen2.5-coder-32b-instruct",
++            "lm_studio/qwen3.6-27b",
++            "openrouter/openai/o3-mini",
++            "openrouter/anthropic/claude-3.5-sonnet",
++            "openrouter/google/gemini-2.0-flash-001",
++        ],
++    )
++    def test_prefixed_models_allowed(self, name):
++        assert is_model_allowed(name)
++
++    @pytest.mark.parametrize(
++        "name",
++        [
++            "",  # empty
++            "lm_studio/",  # prefix without a model id
++            "openrouter/",  # prefix without a model id
++            "totally-made-up-model",
++            "ollama/llama3",  # provider not in the allow-list
++            "gpt-5",  # not in the exact list
++        ],
++    )
++    def test_disallowed_models_rejected(self, name):
++        assert not is_model_allowed(name)
++
++
++class TestArgparseValidators:
++    def test_validate_model_name_passthrough(self):
++        assert validate_model_name("gpt-4o") == "gpt-4o"
++        assert (
++            validate_model_name("lm_studio/qwen2.5-coder-32b-instruct")
++            == "lm_studio/qwen2.5-coder-32b-instruct"
++        )
++
++    def test_validate_model_name_raises_argument_type_error(self):
++        with pytest.raises(argparse.ArgumentTypeError):
++            validate_model_name("not-a-real-model")
++
++    def test_validate_video_eval_model_accepts_gemini(self):
++        assert (
++            validate_video_eval_model("gemini/gemini-2.0-flash-001")
++            == "gemini/gemini-2.0-flash-001"
++        )
++
++    @pytest.mark.parametrize(
++        "name",
++        [
++            "lm_studio/qwen2.5-vl-7b",
++            "openrouter/google/gemini-2.0-flash-001",
++            "gpt-4o",
++            "gemini/",
++        ],
++    )
++    def test_validate_video_eval_model_rejects_non_gemini(self, name):
++        with pytest.raises(argparse.ArgumentTypeError):
++            validate_video_eval_model(name)
++
++
++class TestRegistryCache:
++    def test_clear_cache_reloads(self):
++        # Just exercises the cache-clearing path; content should be identical.
++        before = get_allowed_models()
++        model_registry.clear_cache()
++        after = get_allowed_models()
++        assert before == after
+-- 
+2.43.0
+

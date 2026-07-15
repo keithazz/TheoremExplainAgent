@@ -115,6 +115,18 @@ class RAGVectorStore:
         class LiteLLMEmbeddings(Embeddings):
             def __init__(self, embedding_model):
                 self.embedding_model = embedding_model
+                # LM Studio's OpenAI-compatible endpoint expects an API key
+                # header; default one if unset so local embedding calls work.
+                if self.embedding_model.startswith("lm_studio/") and not os.getenv("LM_STUDIO_API_KEY"):
+                    os.environ.setdefault("LM_STUDIO_API_KEY", "lm-studio")
+
+            def _embedding_kwargs(self) -> dict:
+                # task_type is a Vertex-only parameter; sending it (even as
+                # None) to OpenAI-compatible providers such as LM Studio can
+                # cause request errors, so only include it where valid.
+                if self.embedding_model == "vertex_ai/text-embedding-005":
+                    return {"task_type": "CODE_RETRIEVAL_QUERY"}
+                return {}
 
             def embed_documents(self, texts: list[str]) -> list[list[float]]:
                 litellm.success_callback = []
@@ -122,7 +134,7 @@ class RAGVectorStore:
                 response = embedding(
                     model=self.embedding_model,
                     input=texts,
-                    task_type="CODE_RETRIEVAL_QUERY" if self.embedding_model == "vertex_ai/text-embedding-005" else None
+                    **self._embedding_kwargs()
                 )
                 litellm.success_callback = ["langfuse"]
                 litellm.failure_callback = ["langfuse"]
@@ -134,7 +146,7 @@ class RAGVectorStore:
                 response = embedding(
                     model=self.embedding_model,
                     input=[text],
-                    task_type="CODE_RETRIEVAL_QUERY" if self.embedding_model == "vertex_ai/text-embedding-005" else None
+                    **self._embedding_kwargs()
                 )
                 litellm.success_callback = ["langfuse"]
                 litellm.failure_callback = ["langfuse"]
