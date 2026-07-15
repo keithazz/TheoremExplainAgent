@@ -26,7 +26,7 @@ python generate_video.py --model "openrouter/openai/o3-mini" --theorems_path dat
 python evaluate.py --eval_type all --file_path output/run1/<topic> --output_folder eval_out
 ```
 
-There is no linter/formatter configured upstream; match surrounding style. Python 3.12, conda env `tea`.
+There is no linter/formatter configured upstream; match surrounding style. Python 3.12, managed with `uv` (`.venv/`); activate with `source .venv/bin/activate` before running commands.
 
 ## Architecture map
 

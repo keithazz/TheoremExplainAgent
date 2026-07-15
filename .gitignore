@@ -1,3 +1,10 @@
 **/__pycache__/
 
 .env
+.venv/
+
+output/
+*.pyc
+
+models/
+voiceover_cache/

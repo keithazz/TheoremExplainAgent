@@ -14,6 +14,21 @@ from src.core.parse_video import (
 from mllm_tools.vertex_ai import VertexAIWrapper
 from mllm_tools.gemini import GeminiWrapper
 
+# Repo root (parent of src/). Generated scene scripts import `from src.utils...`,
+# but Manim loads them as standalone files and only puts the script's own folder
+# on sys.path. We must inject the repo root via PYTHONPATH so those imports resolve
+# regardless of the caller's shell state.
+_PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+
+
+def _manim_env():
+    """Return a copy of the environment with the repo root prepended to PYTHONPATH."""
+    env = os.environ.copy()
+    existing = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = _PROJECT_ROOT + (os.pathsep + existing if existing else "")
+    return env
+
+
 class VideoRenderer:
     """Class for rendering and combining Manim animation videos."""
 
@@ -59,7 +74,8 @@ class VideoRenderer:
                     subprocess.run,
                     ["manim", "-qh", file_path, "--media_dir", media_dir, "--progress_bar", "none"],
                     capture_output=True,
-                    text=True
+                    text=True,
+                    env=_manim_env()
                 )
 
                 # if result.returncode != 0, it means that the code is not rendered successfully
@@ -157,7 +173,8 @@ class VideoRenderer:
                         f"manim -qh {file_path} --media_dir {media_dir}",
                         shell=True,
                         capture_output=True,
-                        text=True
+                        text=True,
+                        env=_manim_env()
                     )
                     if result.returncode != 0:
                         raise Exception(result.stderr)

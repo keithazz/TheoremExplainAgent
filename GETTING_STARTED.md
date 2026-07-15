@@ -46,12 +46,17 @@ git clone https://github.com/<your-org>/TheoremExplainAgent.git   # your fork
 cd TheoremExplainAgent
 git apply local-model-support.patch    # if applying the patch to a fresh upstream clone
 
-# Conda (matches upstream) or venv — python 3.12
-conda create --name tea python=3.12.8 -y
-conda activate tea
-pip install -r requirements.txt
-pip install -r requirements-dev.txt    # pytest, for the unit tests
+# Environment managed with uv (https://docs.astral.sh/uv/) — python 3.12
+# Install uv first if you don't have it: curl -LsSf https://astral.sh/uv/install.sh | sh
+uv venv --python 3.12.8              # creates .venv/ pinned to python 3.12.8
+source .venv/bin/activate
+uv pip install -r requirements.txt
+uv pip install -r requirements-dev.txt    # pytest, for the unit tests
 ```
+
+`uv` will download a managed CPython 3.12.8 if that version isn't already on your system, so you don't need a separate Python install. Once `.venv` is active, run the `python`/`pytest` commands below as usual.
+
+Note: unlike conda, a bare `uv venv` does **not** include `setuptools`, so `import manim` would fail with `ModuleNotFoundError: No module named 'pkg_resources'` (via `manim_voiceover`). `requirements.txt` therefore pins `setuptools<81` explicitly (setuptools 81 dropped the bundled `pkg_resources` module) — `uv pip install -r requirements.txt` takes care of it.
 
 Note: `requirements.txt` pins `kokoro-onnx[gpu]`. Inside WSL this pulls `onnxruntime-gpu`; if you don't have CUDA set up inside WSL, install the CPU variant instead (`pip install kokoro-onnx`) — TTS is cheap on CPU.
 
@@ -65,7 +70,7 @@ wget -P models https://github.com/thewh1teagle/kokoro-onnx/releases/download/mod
 
 ### Verify the install
 
-```bash
+```ba
 python -m pytest tests/ -q        # should be all green, no network needed
 python -c "import manim; print(manim.__version__)"   # expect 0.18.x
 ```
@@ -123,8 +128,8 @@ TEA_LLM_MAX_RETRIES=2
 
 ```bash
 python generate_video.py \
-    --model "lm_studio/qwen2.5-coder-32b-instruct" \
-    --helper_model "lm_studio/qwen2.5-coder-32b-instruct" \
+    --model "lm_studio/qwen/qwen3.6-27b" \
+    --helper_model "lm_studio/qwen/qwen3.6-27b" \
     --topic "Bubble Sort" \
     --context "a simple sorting algorithm that repeatedly swaps adjacent elements"
 ```

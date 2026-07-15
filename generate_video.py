@@ -808,7 +808,22 @@ if __name__ == "__main__":
                 async with topic_semaphore:
                     topic = theorem['theorem']
                     print(f"Processing topic: {topic}")
-                    await video_generator.render_video_fix_code(topic, theorem['description'], max_retries=args.max_retries)
+                    file_prefix = re.sub(r'[^a-z0-9_]+', '_', topic.lower())
+                    scene_outline_path = os.path.join(args.output_dir, file_prefix, f"{file_prefix}_scene_outline.txt")
+                    if not os.path.exists(scene_outline_path):
+                        print(f"No scene outline found for '{topic}' at {scene_outline_path}, skipping.")
+                        return
+                    with open(scene_outline_path, "r") as f:
+                        scene_outline = f.read()
+                    implementation_plans_dict = video_generator.load_implementation_plans(topic)
+                    missing = [i for i, plan in implementation_plans_dict.items() if plan is None]
+                    if not implementation_plans_dict or missing:
+                        print(f"Missing implementation plans for '{topic}' scenes: {missing or 'all'}, skipping.")
+                        return
+                    implementation_plans = [implementation_plans_dict[i] for i in sorted(implementation_plans_dict.keys())]
+                    await video_generator.render_video_fix_code(
+                        topic, theorem['description'], scene_outline, implementation_plans,
+                        max_retries=args.max_retries)
 
             async def main():
                 # Use the command-line argument for topic concurrency
@@ -946,7 +961,25 @@ if __name__ == "__main__":
         print(f"Processing topic: {args.topic}")
 
         if args.only_gen_vid:
-            video_generator.render_video_fix_code(args.topic, args.context, max_retries=args.max_retries)
+            # Generate video from existing plans on disk (skip planning)
+            file_prefix = re.sub(r'[^a-z0-9_]+', '_', args.topic.lower())
+            scene_outline_path = os.path.join(args.output_dir, file_prefix, f"{file_prefix}_scene_outline.txt")
+            if not os.path.exists(scene_outline_path):
+                print(f"No scene outline found at {scene_outline_path}. Run planning first (drop --only_gen_vid).")
+                exit(1)
+            with open(scene_outline_path, "r") as f:
+                scene_outline = f.read()
+
+            implementation_plans_dict = video_generator.load_implementation_plans(args.topic)
+            missing = [i for i, plan in implementation_plans_dict.items() if plan is None]
+            if not implementation_plans_dict or missing:
+                print(f"Missing implementation plans for scenes: {missing or 'all'}. Run planning first (drop --only_gen_vid).")
+                exit(1)
+            implementation_plans = [implementation_plans_dict[i] for i in sorted(implementation_plans_dict.keys())]
+
+            asyncio.run(video_generator.render_video_fix_code(
+                args.topic, args.context, scene_outline, implementation_plans,
+                max_retries=args.max_retries))
             exit()
 
         if args.only_combine:

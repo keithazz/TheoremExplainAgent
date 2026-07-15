@@ -1,3 +1,7 @@
+# setuptools ships pkg_resources, which manim_voiceover imports at import time.
+# conda bundled this implicitly; a uv/pip venv does not. Pin <81 — setuptools 81
+# removed the bundled pkg_resources module.
+setuptools<81
 annotated-types~=0.7.0
 azure-cognitiveservices-speech~=1.41.1
 cachetools~=5.5.0
@@ -91,7 +95,8 @@ google-cloud-aiplatform~=1.79.0
 cairosvg
 pylatexenc~=2.10
 ffmpeg-python~=0.2.0
-kokoro-onnx[gpu] # if you have a GPU, otherwise kokoro-onnx
+# kokoro-onnx[gpu] # if you have a GPU (with CUDA)
+kokoro-onnx
 soundfile~=0.13.1
 krippendorff~=0.8.1
 statsmodels~=0.14.4

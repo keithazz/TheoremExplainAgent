@@ -41,12 +41,14 @@ wget --save-cookies /tmp/cookies.txt --keep-session-cookies --no-check-certifica
 
 > **Look at the [FAQ section in this README doc](https://github.com/TIGER-AI-Lab/TheoremExplainAgent?tab=readme-ov-file#-faq) if you encountered any errors. If that didnt help, create a issue**<br>
 
-1. Setting up conda environment
+1. Setting up the Python environment with [uv](https://docs.astral.sh/uv/)
 ```shell
-conda create --name tea python=3.12.8
-conda activate tea
-pip install -r requirements.txt
+# Install uv if you don't have it: curl -LsSf https://astral.sh/uv/install.sh | sh
+uv venv --python 3.12.8
+source .venv/bin/activate
+uv pip install -r requirements.txt
 ```
+> Note: `requirements.txt` pins `setuptools<81` because manim_voiceover imports `pkg_resources`, which a bare `uv`/`pip` venv (unlike conda) doesn't provide — and setuptools 81 removed the bundled `pkg_resources` module.
 
 2. You may also need to install latex and other dependencies for Manim Community. Look at [Manim Installation Docs](https://docs.manim.community/en/stable/installation.html) for more details.
 ```shell
